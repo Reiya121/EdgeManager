@@ -1,0 +1,361 @@
+"""タスクトレイに常駐し、エッジ自動表示の一時停止・表示位置・プラグインの有効化を操作するメニューを提供する。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6 import QtCore, QtGui, QtWidgets
+
+from core.autostart import AutostartRegistration
+from core.models import Edge
+from core.paths import get_log_dir
+from core.plugin_loader import PLUGIN_WIDGET_FILE
+from core.plugin_manager import PluginManager
+from core.repository import EdgeModeSettingsRepository
+from ui.edge_display_controller import EdgeAutoHideController
+from ui.plugin_host import PluginHostWidget
+from ui.settings_dialog import SettingsDialog
+from ui.tray_icon_backend import create_tray_icon_backend
+
+_APP_NAME = "Edge Manager"
+_EDGE_LABELS: tuple[tuple[Edge, str], ...] = (
+    ("top", "上端"),
+    ("left", "左端"),
+    ("right", "右端"),
+)
+_PAUSED_ICON_SIZE = 64
+_TOOLTIP_PAUSED = f"{_APP_NAME}（停止中）"
+_ALREADY_RUNNING_MESSAGE = "既に起動しています。トレイアイコンのメニューから操作してください。"
+_RELOADED_MESSAGE_FORMAT = "プラグインを再読み込みしました（{count}件）。"
+_PLUGIN_FAILED_MESSAGE_FORMAT = "次のプラグインを読み込めませんでした: {names}\n詳細はログを確認してください: {log_dir}"
+_AUTOSTART_FAILED_MESSAGE = "スタートアップ登録を変更できませんでした。詳細はログを確認してください。"
+_NO_PLUGIN_FOUND_LABEL = "プラグインが見つかりません（Option →「追加のプラグインフォルダ」で登録）"
+"""探索したフォルダにプラグインが1つも無い場合に「プラグイン」メニューへ表示する案内。
+
+本体は自分の場所を基準にしたフォルダを自動では探索しないため、初回はここからフォルダの登録へ誘導する。
+"""
+_SELECT_PLUGIN_DIR_CAPTION = "プラグインを入れたフォルダを選択"
+_PLUGIN_DIR_ALREADY_REGISTERED_MESSAGE = "このフォルダは既にプラグインの読み込み先に登録されています。"
+_PLUGIN_DIR_IS_PLUGIN_MESSAGE_FORMAT = (
+    "選択したフォルダはプラグイン本体（{file_name}があるフォルダ）です。\n"
+    "プラグインのフォルダを入れた、1つ上のフォルダを選択してください。"
+)
+
+
+def _set_checked_silently(action: QtGui.QAction, checked: bool) -> None:
+    """`toggled`シグナルを発火させずにアクションのチェック状態を変更する（保存済み設定の表示反映用）。"""
+    action.blockSignals(True)
+    action.setChecked(checked)
+    action.blockSignals(False)
+
+
+def _build_paused_icon(icon: QtGui.QIcon) -> QtGui.QIcon:
+    """停止中の状態を表す、グレーアウトしたアイコンを作る。"""
+    pixmap = icon.pixmap(QtCore.QSize(_PAUSED_ICON_SIZE, _PAUSED_ICON_SIZE), QtGui.QIcon.Mode.Disabled)
+    return QtGui.QIcon(pixmap)
+
+
+class SystemTrayIcon(QtCore.QObject):
+    """エッジ表示ウィジェットをタスクトレイに常駐させ、各種設定をメニューから操作できるようにする。
+
+    このアプリにはエッジ自動表示のみが存在し、通常ウィンドウへ戻す手段は用意しない。
+    トレイアイコンのクリック、またはメニューの「エッジ表示を有効化」で
+    一時停止・再開ができる。停止中はアイコンをグレーアウトし、ツールチップにも状態を出す。
+
+    通知領域へのアイコンの登録自体は`TrayIconBackend`に任せる（Windowsでは、同じ`pythonw.exe`から
+    起動される他のツールと区別されるよう、`QSystemTrayIcon`ではなくWin32 APIで登録する）。
+    """
+
+    def __init__(
+        self,
+        icon: QtGui.QIcon,
+        edge_mode_settings_repository: EdgeModeSettingsRepository,
+        autostart: AutostartRegistration,
+    ) -> None:
+        """初期化。トレイアイコンだけをすぐに表示し、プラグインに依存する機能は`attach()`が
+        呼ばれるまで無効のままにする。
+
+        プラグインの探索・生成はデータ量やプラグイン数に応じて時間がかかりうるため、
+        それを待たずにトレイアイコン自体の表示を済ませ、体感の起動時間を短くするための構成。
+
+        Args:
+            icon: トレイに表示するアイコン（エッジ表示が有効な状態のもの）。
+            edge_mode_settings_repository: エッジ自動表示の設定を永続化するリポジトリ。
+            autostart: 「スタートアップに登録」メニューで操作する自動起動の登録。
+        """
+        super().__init__()
+        self._backend = create_tray_icon_backend(icon, self)
+        self._active_icon = icon
+        self._paused_icon = _build_paused_icon(icon)
+        self._edge_mode_settings_repository = edge_mode_settings_repository
+        self._autostart = autostart
+        self._plugin_host: PluginHostWidget | None = None
+        self._plugin_manager: PluginManager | None = None
+        self._controller: EdgeAutoHideController | None = None
+        self._backend.set_tool_tip(_APP_NAME)
+
+        # 通知領域の実装はメニューを所有しないため、ここで参照を保持し続ける。
+        self._menu = QtWidgets.QMenu()
+        menu = self._menu
+
+        self._active_action = menu.addAction("エッジ表示を有効化")
+        self._active_action.setCheckable(True)
+        # attach()でプラグインの準備が整うまでは操作できないようにしておく。
+        self._active_action.setEnabled(False)
+        self._active_action.toggled.connect(self._on_active_toggled)
+
+        edge_menu = menu.addMenu("表示位置")
+        edge_group = QtGui.QActionGroup(edge_menu)
+        edge_group.setExclusive(True)
+        self._edge_actions: dict[Edge, QtGui.QAction] = {}
+        for value, label in _EDGE_LABELS:
+            action = edge_menu.addAction(label)
+            action.setCheckable(True)
+            action.toggled.connect(lambda checked, v=value: self._on_edge_selected(v, checked))
+            edge_group.addAction(action)
+            self._edge_actions[value] = action
+
+        self._plugin_menu = menu.addMenu("プラグイン")
+        self._show_plugin_menu_loading()
+
+        option_menu = menu.addMenu("Option")
+        self._settings_action = option_menu.addAction("設定...")
+        self._settings_action.triggered.connect(self._open_settings_dialog)
+        # attach()でプラグインの準備が整うまでは操作できないようにしておく。
+        self._settings_action.setEnabled(False)
+        option_menu.addSeparator()
+
+        self._fullscreen_action = option_menu.addAction("フルスクリーン中は表示しない")
+        self._fullscreen_action.setCheckable(True)
+        self._fullscreen_action.setEnabled(False)
+        self._fullscreen_action.toggled.connect(self._on_pause_in_fullscreen_toggled)
+
+        self._restore_focus_action = option_menu.addAction("隠すときにフォーカスを元に戻す")
+        self._restore_focus_action.setCheckable(True)
+        self._restore_focus_action.setEnabled(False)
+        self._restore_focus_action.toggled.connect(self._on_restore_focus_on_hide_toggled)
+
+        self._autostart_action = option_menu.addAction("スタートアップに登録")
+        self._autostart_action.setCheckable(True)
+        self._autostart_action.setEnabled(autostart.is_available())
+        _set_checked_silently(self._autostart_action, autostart.is_enabled())
+        self._autostart_action.toggled.connect(self._on_autostart_toggled)
+
+        option_menu.addSeparator()
+        self._plugin_dirs_menu = option_menu.addMenu("追加のプラグインフォルダ")
+        # attach()でプラグインの準備が整うまでは操作できないようにしておく。
+        self._plugin_dirs_menu.menuAction().setEnabled(False)
+
+        menu.addSeparator()
+        menu.addAction("終了", self._quit)
+        self._backend.set_context_menu(menu)
+
+        self._backend.activated.connect(self._on_activated)
+        self._backend.show()
+
+    # ====================
+    # Public
+    # ====================
+    def attach(self, plugin_host: PluginHostWidget, plugin_manager: PluginManager) -> None:
+        """プラグインの探索・生成が完了した後に呼び、本体機能を有効化する。
+
+        コンストラクタの時点ではまだプラグインに依存する機能（エッジ自動表示・
+        プラグインメニュー）を組み立てず、ここでまとめて有効化する。
+        """
+        self._plugin_host = plugin_host
+        self._plugin_manager = plugin_manager
+        plugin_host.plugins_failed.connect(self._on_plugins_failed)
+        self._controller = EdgeAutoHideController(plugin_host, self._edge_mode_settings_repository)
+
+        self._active_action.setEnabled(True)
+        _set_checked_silently(self._active_action, self._controller.active)
+        # QActionGroupは各アクションのシグナルで現在の選択を把握するため、ここはシグナルを止めずに
+        # チェックする（止めるとグループが選択を把握できず、次に選んだ項目と両方にチェックが残る）。
+        # 発火する`toggled`は現在と同じ端の`set_edge()`になるため、何も変わらない。
+        self._edge_actions[self._controller.edge].setChecked(True)
+        self._fullscreen_action.setEnabled(True)
+        _set_checked_silently(self._fullscreen_action, self._controller.pause_in_fullscreen)
+        self._restore_focus_action.setEnabled(True)
+        _set_checked_silently(self._restore_focus_action, self._controller.restore_focus_on_hide)
+        self._settings_action.setEnabled(True)
+        self._plugin_dirs_menu.menuAction().setEnabled(True)
+
+        self._build_plugin_menu()
+        self._build_plugin_dirs_menu()
+        self._update_status_indicator()
+
+    def show_already_running_message(self) -> None:
+        """多重起動しようとした際に、既に起動中であることをトレイの通知で知らせる。"""
+        self._backend.show_message(_APP_NAME, _ALREADY_RUNNING_MESSAGE)
+
+    def hide(self) -> None:
+        """通知領域からアイコンを取り除く。"""
+        self._backend.hide()
+
+    # ====================
+    # Private
+    # ====================
+    def _update_status_indicator(self) -> None:
+        """エッジ表示の有効/停止に合わせて、アイコンとツールチップを切り替える。"""
+        active = self._controller is None or self._controller.active
+        self._backend.set_icon(self._active_icon if active else self._paused_icon)
+        self._backend.set_tool_tip(_APP_NAME if active else _TOOLTIP_PAUSED)
+
+    def _show_plugin_menu_loading(self) -> None:
+        """プラグインの準備が整うまでの間、「プラグイン」メニューに表示する案内。"""
+        self._plugin_menu.clear()
+        action = self._plugin_menu.addAction("読み込み中...")
+        action.setEnabled(False)
+
+    def _build_plugin_menu(self) -> None:
+        """発見済みプラグインの一覧から、有効/無効を切り替えるチェック項目と再読み込みの項目を構築する。"""
+        assert self._plugin_manager is not None
+        self._plugin_menu.clear()
+        discovered_plugins = self._plugin_manager.discovered_plugins
+        if not discovered_plugins:
+            action = self._plugin_menu.addAction(_NO_PLUGIN_FOUND_LABEL)
+            action.setEnabled(False)
+
+        for plugin_id, discovered in discovered_plugins.items():
+            action = self._plugin_menu.addAction(discovered.plugin_class.DISPLAY_NAME)
+            action.setCheckable(True)
+            action.setChecked(self._plugin_manager.is_enabled(plugin_id))
+            action.toggled.connect(lambda checked, pid=plugin_id: self._on_plugin_toggled(pid, checked))
+
+        # プラグインが1つも見つからない場合でも、フォルダへ追加した後に再読み込みできるようにする。
+        self._plugin_menu.addSeparator()
+        self._plugin_menu.addAction("再読み込み", self._reload_plugins)
+
+    def _build_plugin_dirs_menu(self) -> None:
+        """追加で登録したプラグインフォルダの一覧と、フォルダを追加する項目を構築する。
+
+        登録済みのフォルダはそれぞれサブメニューにし、そこから登録を解除できるようにする。
+        """
+        assert self._plugin_manager is not None
+        # clear()ではサブメニュー自体は破棄されないため、作り直す度に溜まらないよう明示的に破棄する。
+        for submenu in self._plugin_dirs_menu.findChildren(
+            QtWidgets.QMenu, options=QtCore.Qt.FindChildOption.FindDirectChildrenOnly
+        ):
+            submenu.deleteLater()
+        self._plugin_dirs_menu.clear()
+
+        plugin_dirs = self._plugin_manager.extra_plugin_dirs
+        for plugin_dir in plugin_dirs:
+            dir_menu = self._plugin_dirs_menu.addMenu(str(plugin_dir))
+            dir_menu.addAction("登録を解除", lambda d=plugin_dir: self._remove_plugin_dir(d))
+        if plugin_dirs:
+            self._plugin_dirs_menu.addSeparator()
+        self._plugin_dirs_menu.addAction("フォルダを追加...", self._add_plugin_dir)
+
+    def _add_plugin_dir(self) -> None:
+        """選択したフォルダをプラグインの読み込み先に追加し、プラグインを再読み込みする。
+
+        各サブフォルダを1プラグインとして探索するため、プラグイン本体のフォルダそのものが
+        選ばれた場合は登録せずに案内する。
+        """
+        assert self._plugin_manager is not None
+        selected = QtWidgets.QFileDialog.getExistingDirectory(None, _SELECT_PLUGIN_DIR_CAPTION)
+        if not selected:
+            return
+        plugin_dir = Path(selected)
+        if (plugin_dir / PLUGIN_WIDGET_FILE).is_file():
+            message = _PLUGIN_DIR_IS_PLUGIN_MESSAGE_FORMAT.format(file_name=PLUGIN_WIDGET_FILE)
+            self._backend.show_message(_APP_NAME, message, warning=True)
+            return
+        if not self._plugin_manager.add_extra_plugin_dir(plugin_dir):
+            self._backend.show_message(_APP_NAME, _PLUGIN_DIR_ALREADY_REGISTERED_MESSAGE)
+            return
+        self._reload_plugins()
+
+    def _remove_plugin_dir(self, plugin_dir: Path) -> None:
+        """追加で登録したプラグインフォルダの登録を解除し、プラグインを再読み込みする。"""
+        assert self._plugin_manager is not None
+        self._plugin_manager.remove_extra_plugin_dir(plugin_dir)
+        self._reload_plugins()
+
+    def _on_plugin_toggled(self, plugin_id: str, checked: bool) -> None:
+        """プラグインの有効/無効切り替えを反映し、ホストウィジェットのタブへ差分を反映する。"""
+        assert self._plugin_manager is not None
+        assert self._plugin_host is not None
+        self._plugin_manager.set_enabled(plugin_id, checked)
+        self._plugin_host.sync_tabs()
+
+    def _reload_plugins(self) -> None:
+        """プラグインを探索し直してタブを作り直し、メニューにも反映する。"""
+        assert self._plugin_manager is not None
+        assert self._plugin_host is not None
+        self._plugin_host.reload_plugins()
+        self._build_plugin_menu()
+        self._build_plugin_dirs_menu()
+        count = len(self._plugin_manager.discovered_plugins)
+        self._backend.show_message(_APP_NAME, _RELOADED_MESSAGE_FORMAT.format(count=count))
+
+    def _on_plugins_failed(self, names: list[str]) -> None:
+        """読み込み・生成に失敗したプラグインを、ログの場所と合わせて警告の通知で知らせる。"""
+        message = _PLUGIN_FAILED_MESSAGE_FORMAT.format(names="、".join(names), log_dir=get_log_dir())
+        self._backend.show_message(_APP_NAME, message, warning=True)
+
+    def _on_active_toggled(self, checked: bool) -> None:
+        """エッジ自動表示の有効/無効切り替えをコントローラーへ反映する。
+
+        `attach()`が呼ばれてプラグインの準備が整うまではコントローラーが存在しないため、
+        その間は何もしない（メニュー項目自体も`attach()`まで無効化されているが、
+        トレイアイコンのクリック（`_on_activated`）経由でも呼ばれ得るため二重に防御する）。
+        """
+        if self._controller is not None:
+            self._controller.set_active(checked)
+            self._update_status_indicator()
+
+    def _on_activated(self, reason: QtWidgets.QSystemTrayIcon.ActivationReason) -> None:
+        """クリックでエッジ表示の有効/無効をトグルする。
+
+        `DoubleClick`には反応しない。Windowsではダブルクリックの1回目のクリックで既に
+        `Trigger`が通知されるため、両方でトグルすると有効→無効→有効と元に戻ってしまう。
+        `Trigger`だけに反応すれば、ダブルクリックでもクリックと同じく1回だけトグルされる。
+        """
+        if self._controller is None:
+            return
+        if reason != QtWidgets.QSystemTrayIcon.ActivationReason.Trigger:
+            return
+        self._active_action.setChecked(not self._active_action.isChecked())
+
+    def _on_edge_selected(self, edge: Edge, checked: bool) -> None:
+        """表示位置サブメニューでの選択をコントローラーへ反映する。"""
+        if checked and self._controller is not None:
+            self._controller.set_edge(edge)
+
+    def _on_pause_in_fullscreen_toggled(self, checked: bool) -> None:
+        """「フルスクリーン中は表示しない」の切り替えをコントローラーへ反映する。"""
+        if self._controller is not None:
+            self._controller.set_pause_in_fullscreen(checked)
+
+    def _on_restore_focus_on_hide_toggled(self, checked: bool) -> None:
+        """「隠すときにフォーカスを元に戻す」の切り替えをコントローラーへ反映する。"""
+        if self._controller is not None:
+            self._controller.set_restore_focus_on_hide(checked)
+
+    def _open_settings_dialog(self) -> None:
+        """設定ダイアログを開き、OKで閉じられたら編集内容をコントローラーへ反映する。"""
+        if self._controller is None:
+            return
+        dialog = SettingsDialog(self._controller.settings)
+        if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return
+        settings = dialog.result_settings()
+        self._controller.set_show_delay_ms(settings.show_delay_ms)
+        self._controller.set_hide_delay_ms(settings.hide_delay_ms)
+        self._controller.set_panel_sizes(settings.panel_sizes)
+
+    def _on_autostart_toggled(self, checked: bool) -> None:
+        """スタートアップ登録を切り替える。失敗した場合はチェックを元に戻して知らせる。"""
+        if self._autostart.set_enabled(checked):
+            return
+        _set_checked_silently(self._autostart_action, self._autostart.is_enabled())
+        self._backend.show_message(_APP_NAME, _AUTOSTART_FAILED_MESSAGE, warning=True)
+
+    def _quit(self) -> None:
+        """アプリケーションを終了する。"""
+        app = QtCore.QCoreApplication.instance()
+        if app is not None:
+            app.quit()

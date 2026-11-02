@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- Background -->
+  <rect width="256" height="256" rx="52" fill="#C98A1F"/>
+  <!-- Dock notches: 上・左・右いずれの端にもドッキングできることを太いタブで表す（下端はタスクバーと干渉するため対象外） -->
+  <rect x="96" y="34" width="64" height="36" rx="12" fill="#1C1610"/>
+  <rect x="34" y="96" width="36" height="64" rx="12" fill="#1C1610"/>
+  <rect x="186" y="96" width="36" height="64" rx="12" fill="#1C1610"/>
+</svg>
