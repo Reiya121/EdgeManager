@@ -40,3 +40,20 @@ python -m PyInstaller --noconfirm --clean EdgeManager.spec
 python -m pip install --user Pillow
 python -m main.utility.make_icon
 ```
+
+## バージョンの更新手順
+
+1.version.pyを更新
+```python
+APP_VERSION = "1.0.1"
+```
+
+2.変更をコミット
+
+3.本体EXEをビルドします
+
+4.GitHubでタグを作成(v1.0.1)
+
+5.そのタグからGitHub Releaseを作成し、exeを添付
+
+6.ReleaseをDraftではなく公開状態へ
