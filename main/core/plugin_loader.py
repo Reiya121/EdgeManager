@@ -1,17 +1,23 @@
-"""プラグインフォルダを動的に読み込むローダー。
+"""プラグインを動的に読み込むローダー。
 
-指定フォルダ配下の各サブフォルダを1プラグインとして扱い、決められたファイル名（`PLUGIN_WIDGET_FILE`）から
-`EdgeManagerPlugin`を継承したクラスを動的にインポートする。
+探索フォルダ直下の各サブフォルダ、または単一ファイルの`.emplugin`を1プラグインとして扱い、
+決められたファイル名（`PLUGIN_WIDGET_FILE`）から`EdgeManagerPlugin`の派生クラスをインポートする。
 """
 
 from __future__ import annotations
 
+import atexit
 from dataclasses import dataclass
+import hashlib
 import importlib.util
 import logging
 from pathlib import Path
+import shutil
+import stat
 import sys
+import tempfile
 from types import ModuleType
+import zipfile
 
 from main.core.plugin import EdgeManagerPlugin
 
@@ -20,7 +26,14 @@ logger = logging.getLogger(__name__)
 PLUGIN_WIDGET_FILE = "plugin_widget.py"
 """各プラグインフォルダの直下に置く、プラグイン本体を定義するファイル名。"""
 
+PLUGIN_ARCHIVE_SUFFIX = ".emplugin"
+"""1プラグインを1ファイルで配布する際に使うZIP形式の拡張子。"""
+
 _IMPORT_NAMESPACE_FORMAT = "edge_manager_plugin__{name}"
+_MAX_ARCHIVE_FILES = 4096
+_MAX_ARCHIVE_SIZE = 256 * 1024 * 1024
+_ARCHIVE_CACHE_DIR = Path(tempfile.mkdtemp(prefix="edge_manager_plugins_"))
+atexit.register(shutil.rmtree, _ARCHIVE_CACHE_DIR, ignore_errors=True)
 
 
 @dataclass
@@ -44,7 +57,7 @@ class PluginLoadFailure:
 
 
 class PluginLoader:
-    """指定フォルダ配下のサブフォルダから`EdgeManagerPlugin`を継承したクラスを読み込む。"""
+    """指定フォルダ直下のプラグインフォルダまたは`.emplugin`からクラスを読み込む。"""
 
     def __init__(self, plugin_dirs: list[Path]) -> None:
         """初期化。
@@ -72,8 +85,8 @@ class PluginLoader:
         self._failures = []
         discovered: dict[str, DiscoveredPlugin] = {}
         for plugin_dir in self._plugin_dirs:
-            for sub_dir in self._list_plugin_dir(plugin_dir):
-                plugin = self._load_one(sub_dir)
+            for entry in self._list_plugin_dir(plugin_dir):
+                plugin = self._load_one(entry)
                 if plugin is not None:
                     discovered[plugin.plugin_id] = plugin
         return discovered
@@ -97,28 +110,90 @@ class PluginLoader:
             self._failures.append(PluginLoadFailure(plugin_id=str(plugin_dir), path=plugin_dir))
             return []
 
-    def _load_one(self, sub_dir: Path) -> DiscoveredPlugin | None:
-        """1プラグインフォルダを読み込む。失敗した場合はログに記録して`None`を返す。"""
-        if not sub_dir.is_dir():
-            return None
-        widget_path = sub_dir / PLUGIN_WIDGET_FILE
-        if not widget_path.is_file():
+    def _load_one(self, entry: Path) -> DiscoveredPlugin | None:
+        """1件のフォルダまたはアーカイブを読み込む。失敗時は記録して`None`を返す。"""
+        if entry.is_dir():
+            plugin_id = entry.name
+            source_dir = entry
+            display_path = entry / PLUGIN_WIDGET_FILE
+        elif entry.is_file() and entry.suffix.lower() == PLUGIN_ARCHIVE_SUFFIX:
+            plugin_id = entry.stem
+            source_dir = None
+            display_path = entry
+        else:
             return None
 
         try:
-            plugin_class = self._load_plugin_class(widget_path, sub_dir.name)
+            if source_dir is None:
+                source_dir = self._extract_archive(entry)
+            widget_path = source_dir / PLUGIN_WIDGET_FILE
+            if not widget_path.is_file():
+                if entry.is_dir():
+                    return None
+                raise ImportError(f"{PLUGIN_WIDGET_FILE} がアーカイブの直下にありません: {entry}")
+            plugin_class = self._load_plugin_class(widget_path, plugin_id)
         except Exception:
             # プラグイン側のコードは任意の例外を送出しうるため、1件の失敗で探索全体を止めないよう広く捕捉する
-            logger.exception(f"プラグインの読み込みに失敗しました: {sub_dir}")
-            self._failures.append(PluginLoadFailure(plugin_id=sub_dir.name, path=widget_path))
+            logger.exception(f"プラグインの読み込みに失敗しました: {entry}")
+            self._failures.append(PluginLoadFailure(plugin_id=plugin_id, path=display_path))
             return None
 
         if plugin_class is None:
             logger.warning(f"EdgeManagerPluginを継承したクラスが見つかりません: {widget_path}")
-            self._failures.append(PluginLoadFailure(plugin_id=sub_dir.name, path=widget_path))
+            self._failures.append(PluginLoadFailure(plugin_id=plugin_id, path=display_path))
             return None
 
-        return DiscoveredPlugin(plugin_id=sub_dir.name, plugin_class=plugin_class, path=widget_path)
+        return DiscoveredPlugin(plugin_id=plugin_id, plugin_class=plugin_class, path=display_path)
+
+    def _extract_archive(self, archive_path: Path) -> Path:
+        """`.emplugin`をプロセス専用キャッシュへ安全に展開し、そのルートを返す。"""
+        if archive_path.stat().st_size > _MAX_ARCHIVE_SIZE:
+            raise ValueError("アーカイブのファイルサイズが上限を超えています")
+        hasher = hashlib.sha256()
+        with archive_path.open("rb") as archive_file:
+            for chunk in iter(lambda: archive_file.read(1024 * 1024), b""):
+                hasher.update(chunk)
+        digest = hasher.hexdigest()
+        destination = _ARCHIVE_CACHE_DIR / digest
+        if destination.is_dir():
+            return destination
+
+        staging = Path(tempfile.mkdtemp(prefix=f"{digest}_", dir=_ARCHIVE_CACHE_DIR))
+        try:
+            with zipfile.ZipFile(archive_path) as archive:
+                files = [info for info in archive.infolist() if not info.is_dir()]
+                if len(files) > _MAX_ARCHIVE_FILES:
+                    raise ValueError(f"アーカイブ内のファイル数が上限を超えています: {len(files)}")
+                if sum(info.file_size for info in files) > _MAX_ARCHIVE_SIZE:
+                    raise ValueError("アーカイブの展開後サイズが上限を超えています")
+
+                seen_paths: set[str] = set()
+                for info in files:
+                    relative = Path(info.filename.replace("\\", "/"))
+                    if relative.is_absolute() or ".." in relative.parts:
+                        raise ValueError(f"安全でないパスが含まれています: {info.filename}")
+                    normalized = relative.as_posix().casefold()
+                    if normalized in seen_paths:
+                        raise ValueError(f"重複するパスが含まれています: {info.filename}")
+                    seen_paths.add(normalized)
+                    mode = info.external_attr >> 16
+                    if stat.S_ISLNK(mode):
+                        raise ValueError(f"シンボリックリンクは使用できません: {info.filename}")
+
+                    target = (staging / relative).resolve()
+                    try:
+                        target.relative_to(staging.resolve())
+                    except ValueError as error:
+                        raise ValueError(f"安全でないパスが含まれています: {info.filename}") from error
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with archive.open(info) as source, target.open("wb") as output:
+                        shutil.copyfileobj(source, output)
+
+            staging.replace(destination)
+            return destination
+        except Exception:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
 
     def _load_plugin_class(self, path: Path, name: str) -> type[EdgeManagerPlugin] | None:
         """プラグインファイルをモジュールとしてインポートし、プラグインクラスを取り出す。"""

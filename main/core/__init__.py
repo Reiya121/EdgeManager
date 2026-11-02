@@ -12,7 +12,7 @@ from main.core.json_store import read_json_list, read_json_object, write_json_li
 from main.core.models import EdgeModeSettings
 from main.core.paths import APP_ICON_PATH, get_app_data_dir, get_user_plugins_dir
 from main.core.plugin import EdgeManagerPlugin
-from main.core.plugin_loader import DiscoveredPlugin, PluginLoader
+from main.core.plugin_loader import DiscoveredPlugin, PLUGIN_ARCHIVE_SUFFIX, PluginLoader
 from main.core.plugin_manager import PluginManager
 from main.core.repository import EdgeModeSettingsRepository, PluginSettingsRepository
 
@@ -23,6 +23,7 @@ __all__ = [
     "EdgeModeSettings",
     "EdgeModeSettingsRepository",
     "PluginLoader",
+    "PLUGIN_ARCHIVE_SUFFIX",
     "PluginManager",
     "PluginSettingsRepository",
     "get_app_data_dir",

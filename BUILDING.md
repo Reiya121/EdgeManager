@@ -32,6 +32,16 @@ python -m PyInstaller --noconfirm --clean EdgeManager.spec
 
 生成物は `dist\EdgeManager.exe` です。ビルド時は実行中の EdgeManager を終了してください。
 
+## プラグインの1ファイル化
+
+プラグインフォルダは、次のコマンドで配布用の `.emplugin`（ZIP形式）にできます。
+
+```powershell
+python -m main.utility.pack_plugin --all plugins
+```
+
+生成物は既定で `dist\plugins\<プラグインID>.emplugin` です。EdgeManagerは従来のフォルダ形式と `.emplugin` の両方を読み込めます。1件だけ作る場合は、例えば `python -m main.utility.pack_plugin plugins\memo` とします。
+
 ## アイコンの再生成
 
 `main/resources/icon.svg` を変更した場合に実行します。Pillow も必要です。
