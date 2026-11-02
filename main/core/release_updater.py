@@ -124,7 +124,17 @@ class GitHubReleaseUpdater:
 
         self._updates_dir.mkdir(parents=True, exist_ok=True)
         script_path = self._updates_dir / "apply_update.ps1"
+        updater_log_path = self._updates_dir / "updater.log"
         backup_path = self._executable_path.with_suffix(self._executable_path.suffix + ".old")
+        replacement_path = self._executable_path.with_name(
+            f".{self._executable_path.stem}.update{self._executable_path.suffix}"
+        )
+        try:
+            # File.Replaceで同一ボリューム上の原子的な置換を行えるよう、先に実行中EXEの隣へコピーする。
+            shutil.copy2(staged, replacement_path)
+        except OSError:
+            logger.exception("更新EXEを実行中EXEと同じフォルダへ準備できませんでした: %s", replacement_path)
+            return False
         script_path.write_text(_UPDATE_SCRIPT, encoding="utf-8-sig")
         creation_flags = (
             getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -148,16 +158,25 @@ class GitHubReleaseUpdater:
                     "-TargetPath",
                     str(self._executable_path),
                     "-UpdatePath",
-                    str(staged),
+                    str(replacement_path),
                     "-BackupPath",
                     str(backup_path),
+                    "-LogPath",
+                    str(updater_log_path),
                 ],
                 close_fds=True,
                 creationflags=creation_flags,
             )
         except OSError:
             logger.exception("更新適用プロセスを開始できませんでした。")
+            replacement_path.unlink(missing_ok=True)
             return False
+        logger.info(
+            "更新適用プロセスを開始しました（target=%s, update=%s, log=%s）。",
+            self._executable_path,
+            replacement_path,
+            updater_log_path,
+        )
         return True
 
     def _request_json(self, url: str) -> dict[str, Any]:
@@ -244,29 +263,67 @@ _UPDATE_SCRIPT = r'''param(
     [Parameter(Mandatory=$true)][int]$ParentProcessId,
     [Parameter(Mandatory=$true)][string]$TargetPath,
     [Parameter(Mandatory=$true)][string]$UpdatePath,
-    [Parameter(Mandatory=$true)][string]$BackupPath
+    [Parameter(Mandatory=$true)][string]$BackupPath,
+    [Parameter(Mandatory=$true)][string]$LogPath
 )
 
-Wait-Process -Id $ParentProcessId -ErrorAction SilentlyContinue
+function Write-UpdateLog([string]$Message) {
+    $timestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss.fff"
+    Add-Content -LiteralPath $LogPath -Value "$timestamp $Message" -Encoding UTF8
+}
+
+function Replace-WithRetry([string]$Source, [string]$Destination, [string]$Backup) {
+    for ($attempt = 1; $attempt -le 30; $attempt++) {
+        try {
+            if (Test-Path -LiteralPath $Destination) {
+                Remove-Item -LiteralPath $Backup -Force -ErrorAction SilentlyContinue
+                [System.IO.File]::Replace($Source, $Destination, $Backup, $true)
+            }
+            else {
+                Move-Item -LiteralPath $Source -Destination $Destination -Force -ErrorAction Stop
+            }
+            return
+        }
+        catch {
+            if ($attempt -eq 30) { throw }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+}
 
 try {
-    Remove-Item -LiteralPath $BackupPath -Force -ErrorAction SilentlyContinue
-    Move-Item -LiteralPath $TargetPath -Destination $BackupPath -Force
+    Write-UpdateLog "Waiting for process $ParentProcessId."
+    Wait-Process -Id $ParentProcessId -ErrorAction SilentlyContinue
+    Write-UpdateLog "Atomically replacing '$TargetPath' with '$UpdatePath'."
+    Replace-WithRetry $UpdatePath $TargetPath $BackupPath
     try {
-        Move-Item -LiteralPath $UpdatePath -Destination $TargetPath -Force
-        $newProcess = Start-Process -FilePath $TargetPath -WorkingDirectory (Split-Path -Parent $TargetPath) -PassThru
-        Start-Sleep -Seconds 3
-        if ($newProcess.HasExited) {
-            throw "The updated application exited during startup."
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            Write-UpdateLog "Starting updated application (attempt $attempt)."
+            $newProcess = Start-Process -FilePath $TargetPath -WorkingDirectory (Split-Path -Parent $TargetPath) -PassThru -ErrorAction Stop
+            Start-Sleep -Seconds 5
+            if (-not $newProcess.HasExited) {
+                Write-UpdateLog "Update completed successfully; process id is $($newProcess.Id)."
+                Remove-Item -LiteralPath $BackupPath -Force -ErrorAction SilentlyContinue
+                return
+            }
+            Write-UpdateLog "Updated application exited with code $($newProcess.ExitCode)."
         }
-        Remove-Item -LiteralPath $BackupPath -Force -ErrorAction SilentlyContinue
+        throw "The updated application failed to stay running after three attempts."
     }
     catch {
-        Remove-Item -LiteralPath $TargetPath -Force -ErrorAction SilentlyContinue
-        Move-Item -LiteralPath $BackupPath -Destination $TargetPath -Force
+        Write-UpdateLog "Update failed: $($_.Exception.Message). Restoring backup."
+        if (Test-Path -LiteralPath $BackupPath) {
+            $failedPath = "$TargetPath.failed"
+            Remove-Item -LiteralPath $failedPath -Force -ErrorAction SilentlyContinue
+            [System.IO.File]::Replace($BackupPath, $TargetPath, $failedPath, $true)
+            Remove-Item -LiteralPath $failedPath -Force -ErrorAction SilentlyContinue
+        }
         Start-Process -FilePath $TargetPath -WorkingDirectory (Split-Path -Parent $TargetPath)
         throw
     }
+}
+catch {
+    Write-UpdateLog "Updater stopped: $($_.Exception.Message)"
 }
 finally {
     Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue

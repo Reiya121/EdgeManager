@@ -64,7 +64,12 @@ def main() -> None:
     app.aboutToQuit.connect(instance_guard.release)
     # 多重起動で終了するプロセスが同じログファイルへ書き込まないよう、唯一のインスタンスになってから設定する。
     configure_logging(get_log_dir())
-    logger.info("Edge Manager を起動しました。")
+    logger.info(
+        "Edge Manager v%s を起動しました（executable=%s, frozen=%s）。",
+        APP_VERSION,
+        sys.executable,
+        IS_FROZEN,
+    )
     app.aboutToQuit.connect(lambda: logger.info("Edge Manager を終了します。"))
 
     apply_theme(app)
