@@ -19,16 +19,16 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QCursor, QGuiApplication, QScreen
 from PySide6.QtWidgets import QApplication, QWidget
 
-from core.foreground_window import (
+from main.core.foreground_window import (
     get_foreground_window,
     is_foreground_fullscreen,
     restore_foreground_window,
 )
-from core.models import DEFAULT_PANEL_SIZE, Edge, EdgeModeSettings, to_edge
-from core.repository import EdgeModeSettingsRepository
-from core.windows_taskbar import get_auto_hide_taskbar_margins
-from ui.edge_panel import EdgePanel
-from ui.global_hotkey import GlobalHotkey, normalize_hotkey
+from main.core.models import DEFAULT_PANEL_SIZE, Edge, EdgeModeSettings, to_edge
+from main.core.repository import EdgeModeSettingsRepository
+from main.core.windows_taskbar import get_auto_hide_taskbar_margins
+from main.ui.edge_panel import EdgePanel
+from main.ui.global_hotkey import GlobalHotkey, normalize_hotkey
 
 POLL_INTERVAL_MS = 80
 """カーソル位置を確認する間隔。表示・非表示の待ち時間は、この間隔単位で判定される。"""

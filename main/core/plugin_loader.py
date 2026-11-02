@@ -13,7 +13,7 @@ from pathlib import Path
 import sys
 from types import ModuleType
 
-from core.plugin import EdgeManagerPlugin
+from main.core.plugin import EdgeManagerPlugin
 
 logger = logging.getLogger(__name__)
 

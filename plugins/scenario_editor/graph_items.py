@@ -8,7 +8,7 @@ import uuid
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from ui import (
+from main.ui import (
     ACCENT,
     ACCENT_HOVER,
     BORDER,

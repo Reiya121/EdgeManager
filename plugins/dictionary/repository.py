@@ -6,7 +6,7 @@ from datetime import datetime
 import logging
 from pathlib import Path
 
-from core import read_json_list, write_json_list
+from main.core import read_json_list, write_json_list
 
 from .models import DictionaryNote
 

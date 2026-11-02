@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ui import ACCENT, BORDER, BORDER_HOVER, INPUT_BG
+from main.ui import ACCENT, BORDER, BORDER_HOVER, INPUT_BG
 
 from .models import DictionaryNote
 

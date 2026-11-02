@@ -6,7 +6,7 @@ from pathlib import Path
 
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
-from core import EdgeManagerPlugin
+from main.core import EdgeManagerPlugin
 
 from .repository import GraphMemoRepository
 from .tab import GraphMemoTab

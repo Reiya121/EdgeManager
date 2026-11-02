@@ -5,8 +5,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from core.json_store import read_json_object, write_json_object
-from core.models import EdgeModeSettings
+from main.core.json_store import read_json_object, write_json_object
+from main.core.models import EdgeModeSettings
 
 
 class EdgeModeSettingsRepository:

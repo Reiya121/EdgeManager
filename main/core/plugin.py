@@ -20,9 +20,9 @@
 `from .models import ...`のような相対importで参照し合えるようになる（`plugins/memo/`・
 `plugins/dictionary/`を参照）。
 
-本体の機能（この基底クラス・JSON読み書き・テーマの配色定数など）は、`edge_manager.core`・
-`edge_manager.ui`のパッケージから直接importする（例: `from edge_manager.core import EdgeManagerPlugin`）。
-`edge_manager.core.plugin`のような個別モジュールのパスは、本体の整理で変わる可能性がある。
+本体の機能（この基底クラス・JSON読み書き・テーマの配色定数など）は、`main.core`・
+`main.ui`のパッケージから直接importする（例: `from main.core import EdgeManagerPlugin`）。
+`main.core.plugin`のような個別モジュールのパスは、本体の整理で変わる可能性がある。
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ class EdgeManagerPlugin(QWidget):
     STYLESHEET: str = ""
     """このプラグイン固有のウィジェット向けに、アプリケーション全体のスタイルシートへ追加する指定。
 
-    本体のテーマ（`edge_manager.ui.theme`）は標準のQt Widgetsの見た目だけを定義するため、
+    本体のテーマ（`main.ui.theme`）は標準のQt Widgetsの見た目だけを定義するため、
     プラグイン独自のウィジェットクラスやプロパティ向けの指定はここに書く。アプリ全体に効くため、
     セレクタは自プラグインのクラス名や独自プロパティで限定し、配色は`theme`のトークンを使うこと。
     ウィジェット単体への`setStyleSheet`では効かない指定（ptで指定するfont-size等）もここなら効く。

@@ -7,18 +7,18 @@ from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from core.autostart import AutostartRegistration
-from core.models import Edge
-from core.paths import get_log_dir
-from core.plugin_loader import PLUGIN_WIDGET_FILE
-from core.plugin_manager import PluginManager
-from core.repository import EdgeModeSettingsRepository
-from core.release_updater import GitHubReleaseUpdater, ReleaseUpdateResult, ReleaseUpdateStatus
-from core.version import APP_VERSION
-from ui.edge_display_controller import EdgeAutoHideController
-from ui.plugin_host import PluginHostWidget
-from ui.settings_dialog import SettingsDialog
-from ui.tray_icon_backend import create_tray_icon_backend
+from main.core.autostart import AutostartRegistration
+from main.core.models import Edge
+from main.core.paths import get_log_dir
+from main.core.plugin_loader import PLUGIN_WIDGET_FILE
+from main.core.plugin_manager import PluginManager
+from main.core.repository import EdgeModeSettingsRepository
+from main.core.release_updater import GitHubReleaseUpdater, ReleaseUpdateResult, ReleaseUpdateStatus
+from main.core.version import APP_VERSION
+from main.ui.edge_display_controller import EdgeAutoHideController
+from main.ui.plugin_host import PluginHostWidget
+from main.ui.settings_dialog import SettingsDialog
+from main.ui.tray_icon_backend import create_tray_icon_backend
 
 _APP_NAME = f"Edge Manager v{APP_VERSION}"
 _EDGE_LABELS: tuple[tuple[Edge, str], ...] = (

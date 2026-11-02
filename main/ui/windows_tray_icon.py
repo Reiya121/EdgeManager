@@ -20,7 +20,7 @@ from PySide6.QtCore import QCoreApplication, QObject, QSize, Qt
 from PySide6.QtGui import QCursor, QIcon
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
-from ui.tray_icon_backend import TrayIconBackend
+from main.ui.tray_icon_backend import TrayIconBackend
 
 logger = logging.getLogger(__name__)
 

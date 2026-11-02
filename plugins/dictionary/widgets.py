@@ -6,7 +6,7 @@ from PySide6.QtCore import QStringListModel, Qt, Signal
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtWidgets import QCompleter, QHBoxLayout, QLabel, QLineEdit, QPushButton, QTextEdit, QVBoxLayout, QWidget
 
-from ui import ACCENT, ACCENT_TEXT, BORDER, DANGER, DANGER_BG_HOVER, DANGER_FILL_TEXT, TEXT, TEXT_DIM
+from main.ui import ACCENT, ACCENT_TEXT, BORDER, DANGER, DANGER_BG_HOVER, DANGER_FILL_TEXT, TEXT, TEXT_DIM
 
 from .flow_layout import FlowLayout
 

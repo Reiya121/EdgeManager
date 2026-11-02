@@ -6,9 +6,9 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from core.plugin import EdgeManagerPlugin
-from core.plugin_loader import DiscoveredPlugin, PluginLoader
-from core.repository import PluginSettingsRepository
+from main.core.plugin import EdgeManagerPlugin
+from main.core.plugin_loader import DiscoveredPlugin, PluginLoader
+from main.core.repository import PluginSettingsRepository
 
 logger = logging.getLogger(__name__)
 

@@ -7,14 +7,22 @@ import logging
 import sys
 from pathlib import Path
 
+# Support direct execution with ``python main/main.py``. In that mode Python
+# otherwise searches this directory first and mistakes main.py for the
+# top-level ``main`` package.
+if __package__ in (None, ""):
+    project_root = str(Path(__file__).resolve().parent.parent)
+    if project_root not in sys.path:
+        sys.path.insert(0, project_root)
+
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
-from core.app_id import set_application_id
-from core.autostart import AutostartRegistration
-from core.logging_setup import configure_logging
-from core.paths import (
+from main.core.app_id import set_application_id
+from main.core.autostart import AutostartRegistration
+from main.core.logging_setup import configure_logging
+from main.core.paths import (
     APP_ICON_PATH,
     EDGE_MODE_SETTINGS_FILE_NAME,
     IS_FROZEN,
@@ -24,14 +32,14 @@ from core.paths import (
     get_log_dir,
     get_user_plugins_dir,
 )
-from core.release_updater import GitHubReleaseUpdater
-from core.version import APP_VERSION
-from core.plugin_manager import PluginManager
-from core.repository import EdgeModeSettingsRepository, PluginSettingsRepository
-from core.single_instance import APPLICATION_NAME, SingleInstanceGuard
-from ui.plugin_host import PluginHostWidget
-from ui.theme import apply_theme
-from ui.tray import SystemTrayIcon
+from main.core.release_updater import GitHubReleaseUpdater
+from main.core.version import APP_VERSION
+from main.core.plugin_manager import PluginManager
+from main.core.repository import EdgeModeSettingsRepository, PluginSettingsRepository
+from main.core.single_instance import APPLICATION_NAME, SingleInstanceGuard
+from main.ui.plugin_host import PluginHostWidget
+from main.ui.theme import apply_theme
+from main.ui.tray import SystemTrayIcon
 
 logger = logging.getLogger(__name__)
 

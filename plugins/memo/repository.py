@@ -6,7 +6,7 @@ from datetime import datetime
 import logging
 from pathlib import Path
 
-from core import read_json_object, write_json_object
+from main.core import read_json_object, write_json_object
 
 from .models import ProgressCategory, ProgressPage
 

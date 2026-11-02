@@ -6,7 +6,7 @@ import re
 
 from PySide6 import QtGui
 
-from ui import SURFACE_HOVER, TEXT, TEXT_DIM
+from main.ui import SURFACE_HOVER, TEXT, TEXT_DIM
 
 from .theme import (
     COLOR_TAG_COLORS,

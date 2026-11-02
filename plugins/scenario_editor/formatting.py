@@ -12,7 +12,7 @@ import uuid
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from ui import TEXT
+from main.ui import TEXT
 
 from .editor_widgets import MemoEditor
 

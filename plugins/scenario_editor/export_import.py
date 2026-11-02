@@ -10,7 +10,7 @@ from typing import Any
 
 from PySide6 import QtGui, QtWidgets
 
-from ui import BG, BORDER, TEXT
+from main.ui import BG, BORDER, TEXT
 
 from .dialogs import ExportDialog
 from .editor_widgets import GroupedEditorArea

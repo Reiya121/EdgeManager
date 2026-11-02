@@ -1,7 +1,7 @@
 """Convert resources/icon.svg to a multi-resolution Windows icon.
 
 Run once before building with PyInstaller:
-    python make_icon.py
+    python -m main.utility.make_icon
 """
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage, QPainter
 from PySide6.QtSvg import QSvgRenderer
 
-ROOT_DIR = Path(__file__).resolve().parent
+ROOT_DIR = Path(__file__).resolve().parents[1]
 SVG_FILE = ROOT_DIR / "resources" / "icon.svg"
 ICO_FILE = ROOT_DIR / "resources" / "icon.ico"
 TEMP_PNG = ROOT_DIR / "resources" / "_icon_512_tmp.png"

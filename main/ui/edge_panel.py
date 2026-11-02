@@ -19,8 +19,8 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QBoxLayout, QToolButton, QWidget
 
-from core.models import DEFAULT_EDGE, Edge
-from ui.theme import ACCENT, TEXT_DIM
+from main.core.models import DEFAULT_EDGE, Edge
+from main.ui.theme import ACCENT, TEXT_DIM
 
 _GRIP_THICKNESS = 6
 _PIN_BUTTON_SIZE = 22

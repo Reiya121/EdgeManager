@@ -1,6 +1,6 @@
 """シナリオエディタ タブ固有の配色定数と、アプリケーション全体のスタイルシートへ追加する指定。
 
-配色はedge_manager本体の計器盤風ダークテーマ（`edge_manager.ui.theme`）に合わせる。
+配色はEdgeManager本体の計器盤風ダークテーマ（`main.ui.theme`）に合わせる。
 標準のQt Widgets（ボタン・入力欄・タブ・一覧・メニュー等）は、本体がアプリケーション全体に
 適用するスタイルシートによってそのまま本体と同じ見た目になるため、ここでは本体のテーマが
 扱わない部品（グループ切替バー・ノードエディタ・ダイアログ内のツリー等）向けの指定
@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from PySide6 import QtWidgets
 
-from ui import (
+from main.ui import (
     ACCENT,
     ACCENT_TEXT,
     BG,

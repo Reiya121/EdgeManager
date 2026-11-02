@@ -9,10 +9,10 @@ from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QApplication, QLabel, QLayout, QTabBar, QTabWidget, QVBoxLayout, QWidget
 
-from core.plugin import EdgeManagerPlugin
-from core.plugin_loader import DiscoveredPlugin
-from core.plugin_manager import PluginManager
-from ui.theme import is_valid_plugin_stylesheet, set_plugin_stylesheets
+from main.core.plugin import EdgeManagerPlugin
+from main.core.plugin_loader import DiscoveredPlugin
+from main.core.plugin_manager import PluginManager
+from main.ui.theme import is_valid_plugin_stylesheet, set_plugin_stylesheets
 
 logger = logging.getLogger(__name__)
 

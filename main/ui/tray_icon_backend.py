@@ -116,7 +116,7 @@ def create_tray_icon_backend(icon: QIcon, parent: QObject | None = None) -> Tray
     その準備に失敗した場合は、`QSystemTrayIcon`による実装で代用する（区別はされないが動作はする）。
     """
     if sys.platform == "win32":
-        from ui.windows_tray_icon import WindowsTrayIconBackend
+        from main.ui.windows_tray_icon import WindowsTrayIconBackend
 
         try:
             return WindowsTrayIconBackend(icon, parent)

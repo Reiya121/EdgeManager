@@ -20,7 +20,7 @@ import uuid
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from ui import ACCENT, ACCENT_TEXT, BORDER, BORDER_HOVER, FONT_FAMILY, TEXT
+from main.ui import ACCENT, ACCENT_TEXT, BORDER, BORDER_HOVER, FONT_FAMILY, TEXT
 
 from .constants import AUTOSAVE_DEBOUNCE_MS, PREVIEW_DEBOUNCE_MS
 from .dialogs import GlossaryManagerDialog, SnippetManagerDialog

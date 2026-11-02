@@ -8,7 +8,7 @@ from pathlib import Path
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
-from core import EdgeManagerPlugin
+from main.core import EdgeManagerPlugin
 
 from .constants import PINNED_FILE_NAME
 from .repository import PinnedClipRepository

@@ -18,9 +18,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.models import MAX_HIDE_DELAY_MS, MAX_PANEL_SIZE, MAX_SHOW_DELAY_MS, Edge, EdgeModeSettings
-from ui.edge_display_controller import MIN_PANEL_SIZE, POLL_INTERVAL_MS
-from ui.global_hotkey import normalize_hotkey
+from main.core.models import MAX_HIDE_DELAY_MS, MAX_PANEL_SIZE, MAX_SHOW_DELAY_MS, Edge, EdgeModeSettings
+from main.ui.edge_display_controller import MIN_PANEL_SIZE, POLL_INTERVAL_MS
+from main.ui.global_hotkey import normalize_hotkey
 
 _WINDOW_TITLE = "Edge Manager 設定"
 _PANEL_SIZE_STEP_PX = 20

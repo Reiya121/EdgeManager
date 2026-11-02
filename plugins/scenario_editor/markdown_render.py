@@ -6,7 +6,7 @@ import html as _html
 import re
 from typing import Any
 
-from ui import BORDER, DANGER_TEXT, INPUT_BG, SURFACE, SURFACE_HOVER, TEXT
+from main.ui import BORDER, DANGER_TEXT, INPUT_BG, SURFACE, SURFACE_HOVER, TEXT
 
 from .theme import (
     COLOR_TAG_COLORS,

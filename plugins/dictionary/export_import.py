@@ -14,7 +14,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from core import write_json_object
+from main.core import write_json_object
 
 from .models import DictionaryNote
 
