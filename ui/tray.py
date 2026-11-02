@@ -13,12 +13,14 @@ from core.paths import get_log_dir
 from core.plugin_loader import PLUGIN_WIDGET_FILE
 from core.plugin_manager import PluginManager
 from core.repository import EdgeModeSettingsRepository
+from core.release_updater import GitHubReleaseUpdater, ReleaseUpdateResult, ReleaseUpdateStatus
+from core.version import APP_VERSION
 from ui.edge_display_controller import EdgeAutoHideController
 from ui.plugin_host import PluginHostWidget
 from ui.settings_dialog import SettingsDialog
 from ui.tray_icon_backend import create_tray_icon_backend
 
-_APP_NAME = "Edge Manager v1.0.0"
+_APP_NAME = f"Edge Manager v{APP_VERSION}"
 _EDGE_LABELS: tuple[tuple[Edge, str], ...] = (
     ("top", "上端"),
     ("left", "左端"),
@@ -31,6 +33,7 @@ _RELOADED_MESSAGE_FORMAT = "プラグインを再読み込みしました（{cou
 _PLUGIN_FAILED_MESSAGE_FORMAT = "次のプラグインを読み込めませんでした: {names}\n詳細はログを確認してください: {log_dir}"
 _AUTOSTART_FAILED_MESSAGE = "スタートアップ登録を変更できませんでした。詳細はログを確認してください。"
 _HOTKEY_FAILED_MESSAGE = "ショートカットを登録できませんでした。他のアプリで使われていないキーを指定してください。"
+_UPDATE_READY_MESSAGE = "新しいバージョン {version} をダウンロードしました。\n今すぐ再起動して適用しますか？"
 _NO_PLUGIN_FOUND_LABEL = "プラグインが見つかりません（Option →「追加のプラグインフォルダ」で登録）"
 """探索したフォルダにプラグインが1つも無い場合に「プラグイン」メニューへ表示する案内。
 
@@ -55,6 +58,19 @@ def _build_paused_icon(icon: QtGui.QIcon) -> QtGui.QIcon:
     """停止中の状態を表す、グレーアウトしたアイコンを作る。"""
     pixmap = icon.pixmap(QtCore.QSize(_PAUSED_ICON_SIZE, _PAUSED_ICON_SIZE), QtGui.QIcon.Mode.Disabled)
     return QtGui.QIcon(pixmap)
+
+
+class _ReleaseUpdateThread(QtCore.QThread):
+    """UI を止めずにReleaseの確認とダウンロードを行う。"""
+
+    completed = QtCore.Signal(object)
+
+    def __init__(self, updater: GitHubReleaseUpdater, parent: QtCore.QObject) -> None:
+        super().__init__(parent)
+        self._updater = updater
+
+    def run(self) -> None:
+        self.completed.emit(self._updater.check_and_download())
 
 
 class SystemTrayIcon(QtCore.QObject):
@@ -94,6 +110,9 @@ class SystemTrayIcon(QtCore.QObject):
         self._plugin_host: PluginHostWidget | None = None
         self._plugin_manager: PluginManager | None = None
         self._controller: EdgeAutoHideController | None = None
+        self._release_updater: GitHubReleaseUpdater | None = None
+        self._update_thread: _ReleaseUpdateThread | None = None
+        self._manual_update_check = False
         self._backend.set_tool_tip(_APP_NAME)
 
         # 通知領域の実装はメニューを所有しないため、ここで参照を保持し続ける。
@@ -143,6 +162,10 @@ class SystemTrayIcon(QtCore.QObject):
         _set_checked_silently(self._autostart_action, autostart.is_enabled())
         self._autostart_action.toggled.connect(self._on_autostart_toggled)
 
+        self._update_action = option_menu.addAction("アップデートを確認")
+        self._update_action.setEnabled(False)
+        self._update_action.triggered.connect(lambda: self._start_release_update(manual=True))
+
         option_menu.addSeparator()
         self._plugin_dirs_menu = option_menu.addMenu("追加のプラグインフォルダ")
         # attach()でプラグインの準備が整うまでは操作できないようにしておく。
@@ -188,6 +211,14 @@ class SystemTrayIcon(QtCore.QObject):
         self._build_plugin_menu()
         self._build_plugin_dirs_menu()
         self._update_status_indicator()
+
+    def set_release_updater(self, updater: GitHubReleaseUpdater) -> None:
+        """Release更新を有効化し、起動後に一度だけ自動確認する。"""
+        self._release_updater = updater
+        available = updater.is_available()
+        self._update_action.setEnabled(available)
+        if available:
+            QtCore.QTimer.singleShot(1000, lambda: self._start_release_update(manual=False))
 
     def show_already_running_message(self) -> None:
         """多重起動しようとした際に、既に起動中であることをトレイの通知で知らせる。"""
@@ -361,8 +392,53 @@ class SystemTrayIcon(QtCore.QObject):
         _set_checked_silently(self._autostart_action, self._autostart.is_enabled())
         self._backend.show_message(_APP_NAME, _AUTOSTART_FAILED_MESSAGE, warning=True)
 
+    def _start_release_update(self, *, manual: bool) -> None:
+        """Release更新をバックグラウンドで開始する。"""
+        if self._release_updater is None or self._update_thread is not None:
+            return
+        self._manual_update_check = manual
+        self._update_action.setEnabled(False)
+        thread = _ReleaseUpdateThread(self._release_updater, self)
+        self._update_thread = thread
+        thread.completed.connect(self._on_release_update_completed)
+        thread.finished.connect(self._on_release_update_thread_finished)
+        thread.finished.connect(thread.deleteLater)
+        thread.start()
+
+    def _on_release_update_completed(self, result: ReleaseUpdateResult) -> None:
+        """更新結果を通知し、メニューを再び操作可能にする。"""
+        manual = self._manual_update_check
+        if result.status is ReleaseUpdateStatus.UPDATE_READY:
+            answer = QtWidgets.QMessageBox.question(
+                None,
+                _APP_NAME,
+                _UPDATE_READY_MESSAGE.format(version=result.version),
+                QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+                QtWidgets.QMessageBox.StandardButton.Yes,
+            )
+            if answer is QtWidgets.QMessageBox.StandardButton.Yes:
+                if self._release_updater is not None and self._release_updater.install_and_restart():
+                    app = QtCore.QCoreApplication.instance()
+                    if app is not None:
+                        app.quit()
+                else:
+                    self._backend.show_message(_APP_NAME, "更新の適用を開始できませんでした。", warning=True)
+        elif manual and result.status is ReleaseUpdateStatus.UP_TO_DATE:
+            self._backend.show_message(_APP_NAME, "最新版です。")
+        elif result.status not in (ReleaseUpdateStatus.UP_TO_DATE, ReleaseUpdateStatus.UNAVAILABLE):
+            self._backend.show_message(_APP_NAME, result.message, warning=True)
+
+    def _on_release_update_thread_finished(self) -> None:
+        """更新スレッドを解放し、メニューを再び操作可能にする。"""
+        self._update_thread = None
+        if self._release_updater is not None:
+            self._update_action.setEnabled(self._release_updater.is_available())
+
     def _quit(self) -> None:
         """アプリケーションを終了する。"""
+        if self._update_thread is not None:
+            self._backend.show_message(_APP_NAME, "更新確認が終わってから終了してください。")
+            return
         app = QtCore.QCoreApplication.instance()
         if app is not None:
             app.quit()

@@ -1,0 +1,55 @@
+name: Build and publish release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements-build.txt
+
+      - name: Verify tag and application version
+        shell: pwsh
+        run: |
+          $source = Get-Content -Raw -LiteralPath core/version.py
+          if ($source -notmatch 'APP_VERSION\s*=\s*"([^"]+)"') {
+            throw "APP_VERSION could not be read."
+          }
+          $expectedTag = "v$($Matches[1])"
+          if ($env:GITHUB_REF_NAME -ne $expectedTag) {
+            throw "Tag $env:GITHUB_REF_NAME does not match APP_VERSION $($Matches[1])."
+          }
+
+      - name: Install build dependencies
+        run: python -m pip install --requirement requirements-build.txt
+
+      - name: Build executable
+        run: python -m PyInstaller --clean EdgeManager.spec
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view $env:GITHUB_REF_NAME *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:GITHUB_REF_NAME dist/EdgeManager.exe --clobber
+          }
+          else {
+            gh release create $env:GITHUB_REF_NAME dist/EdgeManager.exe --generate-notes --title $env:GITHUB_REF_NAME
+          }

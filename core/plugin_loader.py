@@ -1,7 +1,6 @@
 """プラグインフォルダを動的に読み込むローダー。
 
-社内の`dfPysideLib.dock.DockPluginLoader`と同様に、指定フォルダ配下の各サブフォルダを
-1プラグインとして扱い、決められたファイル名（`PLUGIN_WIDGET_FILE`）から
+指定フォルダ配下の各サブフォルダを1プラグインとして扱い、決められたファイル名（`PLUGIN_WIDGET_FILE`）から
 `EdgeManagerPlugin`を継承したクラスを動的にインポートする。
 """
 

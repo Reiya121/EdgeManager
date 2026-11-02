@@ -24,6 +24,8 @@ from core.paths import (
     get_log_dir,
     get_user_plugins_dir,
 )
+from core.release_updater import GitHubReleaseUpdater
+from core.version import APP_VERSION
 from core.plugin_manager import PluginManager
 from core.repository import EdgeModeSettingsRepository, PluginSettingsRepository
 from core.single_instance import APPLICATION_NAME, SingleInstanceGuard
@@ -77,6 +79,14 @@ def main() -> None:
     # トレイアイコンを先に表示し、体感の起動時間を短くする。プラグインに依存する機能
     # （エッジ自動表示・プラグインメニュー）はattach()が呼ばれるまで無効のまま。
     tray = SystemTrayIcon(icon, edge_mode_settings_repository, autostart)
+    tray.set_release_updater(
+        GitHubReleaseUpdater(
+            "Reiya121/EdgeManager",
+            APP_VERSION,
+            data_dir / "updates",
+            frozen=IS_FROZEN,
+        )
+    )
     instance_guard.another_instance_started.connect(tray.show_already_running_message)
 
     def _finish_startup() -> None:
