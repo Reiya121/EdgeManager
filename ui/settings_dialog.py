@@ -5,11 +5,14 @@ from __future__ import annotations
 
 import dataclasses
 
+from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFormLayout,
     QLabel,
+    QKeySequenceEdit,
+    QMessageBox,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -17,6 +20,7 @@ from PySide6.QtWidgets import (
 
 from core.models import MAX_HIDE_DELAY_MS, MAX_PANEL_SIZE, MAX_SHOW_DELAY_MS, Edge, EdgeModeSettings
 from ui.edge_display_controller import MIN_PANEL_SIZE, POLL_INTERVAL_MS
+from ui.global_hotkey import normalize_hotkey
 
 _WINDOW_TITLE = "Edge Manager 設定"
 _PANEL_SIZE_STEP_PX = 20
@@ -40,7 +44,7 @@ def _make_spin_box(minimum: int, maximum: int, step: int, suffix: str) -> QSpinB
 
 
 class SettingsDialog(QDialog):
-    """表示までの待ち時間・隠すまでの猶予・端ごとのパネルサイズを編集するダイアログ。
+    """待ち時間・強制表示ショートカット・端ごとのパネルサイズを編集するダイアログ。
 
     表示位置やフルスクリーン時の動作など、トレイメニューから直接切り替えられる設定はここには並べない。
     OKで閉じた後に`result_settings()`で編集結果を取り出し、呼び出し側でコントローラーへ反映する。
@@ -65,10 +69,17 @@ class SettingsDialog(QDialog):
             edge: _make_spin_box(MIN_PANEL_SIZE, MAX_PANEL_SIZE, _PANEL_SIZE_STEP_PX, " px")
             for edge, _ in _PANEL_SIZE_LABELS
         }
+        self._global_hotkey_edit = QKeySequenceEdit()
+        self._global_hotkey_edit.setMaximumSequenceLength(1)
+        self._global_hotkey_edit.setClearButtonEnabled(True)
+        self._global_hotkey_edit.setToolTip(
+            "フルスクリーン中などでもパネルを強制表示します。空欄にすると無効になります。"
+        )
 
         form = QFormLayout()
         form.addRow("表示までの待ち時間", self._show_delay_spin)
         form.addRow("隠すまでの猶予", self._hide_delay_spin)
+        form.addRow("強制表示ショートカット", self._global_hotkey_edit)
         for edge, label in _PANEL_SIZE_LABELS:
             form.addRow(label, self._panel_size_spins[edge])
 
@@ -83,7 +94,7 @@ class SettingsDialog(QDialog):
         )
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("キャンセル")
         buttons.button(QDialogButtonBox.StandardButton.RestoreDefaults).setText("既定に戻す")
-        buttons.accepted.connect(self.accept)
+        buttons.accepted.connect(self._accept_if_valid)
         buttons.rejected.connect(self.reject)
         buttons.button(QDialogButtonBox.StandardButton.RestoreDefaults).clicked.connect(self.restore_defaults)
 
@@ -99,11 +110,16 @@ class SettingsDialog(QDialog):
     # ====================
     def result_settings(self) -> EdgeModeSettings:
         """編集前の設定に、このダイアログで編集した値を反映した設定を返す。"""
+        hotkey = normalize_hotkey(
+            self._global_hotkey_edit.keySequence().toString(QKeySequence.SequenceFormat.PortableText)
+        )
+        assert hotkey is not None
         return dataclasses.replace(
             self._settings,
             show_delay_ms=self._show_delay_spin.value(),
             hide_delay_ms=self._hide_delay_spin.value(),
             panel_sizes={edge: spin.value() for edge, spin in self._panel_size_spins.items()},
+            global_hotkey=hotkey,
         )
 
     def restore_defaults(self) -> None:
@@ -117,5 +133,19 @@ class SettingsDialog(QDialog):
         """設定の値を各入力欄へ表示する。"""
         self._show_delay_spin.setValue(settings.show_delay_ms)
         self._hide_delay_spin.setValue(settings.hide_delay_ms)
+        self._global_hotkey_edit.setKeySequence(settings.global_hotkey)
         for edge, spin in self._panel_size_spins.items():
             spin.setValue(settings.panel_sizes[edge])
+
+    def _accept_if_valid(self) -> None:
+        """修飾キーを含む、Windowsで登録可能なキー設定の場合だけ確定する。"""
+        key_sequence = self._global_hotkey_edit.keySequence()
+        sequence = key_sequence.toString(QKeySequence.SequenceFormat.PortableText)
+        if normalize_hotkey(sequence) is None:
+            QMessageBox.warning(
+                self,
+                "ショートカットを確認してください",
+                "強制表示ショートカットには、Ctrl・Alt・Shift・Winのいずれかを含む1組のキーを指定してください。",
+            )
+            return
+        self.accept()

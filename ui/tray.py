@@ -18,7 +18,7 @@ from ui.plugin_host import PluginHostWidget
 from ui.settings_dialog import SettingsDialog
 from ui.tray_icon_backend import create_tray_icon_backend
 
-_APP_NAME = "Edge Manager"
+_APP_NAME = "Edge Manager v1.0.0"
 _EDGE_LABELS: tuple[tuple[Edge, str], ...] = (
     ("top", "上端"),
     ("left", "左端"),
@@ -30,6 +30,7 @@ _ALREADY_RUNNING_MESSAGE = "既に起動しています。トレイアイコン�
 _RELOADED_MESSAGE_FORMAT = "プラグインを再読み込みしました（{count}件）。"
 _PLUGIN_FAILED_MESSAGE_FORMAT = "次のプラグインを読み込めませんでした: {names}\n詳細はログを確認してください: {log_dir}"
 _AUTOSTART_FAILED_MESSAGE = "スタートアップ登録を変更できませんでした。詳細はログを確認してください。"
+_HOTKEY_FAILED_MESSAGE = "ショートカットを登録できませんでした。他のアプリで使われていないキーを指定してください。"
 _NO_PLUGIN_FOUND_LABEL = "プラグインが見つかりません（Option →「追加のプラグインフォルダ」で登録）"
 """探索したフォルダにプラグインが1つも無い場合に「プラグイン」メニューへ表示する案内。
 
@@ -180,6 +181,9 @@ class SystemTrayIcon(QtCore.QObject):
         _set_checked_silently(self._restore_focus_action, self._controller.restore_focus_on_hide)
         self._settings_action.setEnabled(True)
         self._plugin_dirs_menu.menuAction().setEnabled(True)
+
+        if not self._controller.global_hotkey_registered:
+            self._backend.show_message(_APP_NAME, _HOTKEY_FAILED_MESSAGE, warning=True)
 
         self._build_plugin_menu()
         self._build_plugin_dirs_menu()
@@ -343,6 +347,9 @@ class SystemTrayIcon(QtCore.QObject):
         if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
             return
         settings = dialog.result_settings()
+        hotkey_changed = settings.global_hotkey != self._controller.global_hotkey
+        if hotkey_changed and not self._controller.set_global_hotkey(settings.global_hotkey):
+            self._backend.show_message(_APP_NAME, _HOTKEY_FAILED_MESSAGE, warning=True)
         self._controller.set_show_delay_ms(settings.show_delay_ms)
         self._controller.set_hide_delay_ms(settings.hide_delay_ms)
         self._controller.set_panel_sizes(settings.panel_sizes)

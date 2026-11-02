@@ -25,6 +25,8 @@ _DEFAULT_HIDE_DELAY_MS = 5
 """既定のカーソルがパネルの外に出てからパネルを隠すまでの時間（ミリ秒）"""
 MAX_HIDE_DELAY_MS = 2000
 """カーソルがパネルの外に出てからパネルを隠すまでの時間として設定できる上限（ミリ秒）"""
+DEFAULT_GLOBAL_HOTKEY = "Ctrl+Alt+E"
+"""画面端の判定を迂回してパネルを強制表示するグローバルホットキーの既定値。"""
 
 
 def to_edge(value: object) -> Edge | None:
@@ -68,6 +70,8 @@ class EdgeModeSettings:
             パネルを表示しないかどうか。
         restore_focus_on_hide: パネルを隠す際、パネルがキーボード入力を受け取っていれば、
             表示前の前面ウィンドウへフォーカスを戻すかどうか。
+        global_hotkey: フルスクリーン抑制や画面端判定を迂回してパネルを表示するショートカット。
+            空文字の場合は無効。
     """
 
     enabled: bool = True
@@ -77,6 +81,7 @@ class EdgeModeSettings:
     hide_delay_ms: int = _DEFAULT_HIDE_DELAY_MS
     pause_in_fullscreen: bool = True
     restore_focus_on_hide: bool = True
+    global_hotkey: str = DEFAULT_GLOBAL_HOTKEY
 
     # ====================
     # Public
@@ -91,11 +96,13 @@ class EdgeModeSettings:
             "hide_delay_ms": self.hide_delay_ms,
             "pause_in_fullscreen": self.pause_in_fullscreen,
             "restore_focus_on_hide": self.restore_focus_on_hide,
+            "global_hotkey": self.global_hotkey,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> EdgeModeSettings:
         """JSON辞書からインスタンスを復元する。不正な値はデフォルトにフォールバックする。"""
+        global_hotkey = data.get("global_hotkey", DEFAULT_GLOBAL_HOTKEY)
         return cls(
             enabled=bool(data.get("enabled", True)),
             edge=to_edge(data.get("edge")) or DEFAULT_EDGE,
@@ -104,6 +111,7 @@ class EdgeModeSettings:
             hide_delay_ms=_to_clamped_int(data.get("hide_delay_ms"), _DEFAULT_HIDE_DELAY_MS, 0, MAX_HIDE_DELAY_MS),
             pause_in_fullscreen=bool(data.get("pause_in_fullscreen", True)),
             restore_focus_on_hide=bool(data.get("restore_focus_on_hide", True)),
+            global_hotkey=global_hotkey if isinstance(global_hotkey, str) else DEFAULT_GLOBAL_HOTKEY,
         )
 
     # ====================

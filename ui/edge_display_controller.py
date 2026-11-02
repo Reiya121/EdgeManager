@@ -26,7 +26,9 @@ from core.foreground_window import (
 )
 from core.models import DEFAULT_PANEL_SIZE, Edge, EdgeModeSettings, to_edge
 from core.repository import EdgeModeSettingsRepository
+from core.windows_taskbar import get_auto_hide_taskbar_margins
 from ui.edge_panel import EdgePanel
+from ui.global_hotkey import GlobalHotkey, normalize_hotkey
 
 POLL_INTERVAL_MS = 80
 """カーソル位置を確認する間隔。表示・非表示の待ち時間は、この間隔単位で判定される。"""
@@ -108,6 +110,7 @@ class EdgeAutoHideController(QObject):
         self._hide_delay_ms = settings.hide_delay_ms
         self._pause_in_fullscreen = settings.pause_in_fullscreen
         self._restore_focus_on_hide = settings.restore_focus_on_hide
+        self._global_hotkey_sequence = normalize_hotkey(settings.global_hotkey) or ""
 
         self._panel = EdgePanel()
         self._panel.setWindowFlags(
@@ -127,6 +130,8 @@ class EdgeAutoHideController(QObject):
         self._active = False
         self._panel_visible = False
         self._current_screen: QScreen | None = None
+        self._shown_target_geometry: QRect | None = None
+        """表示中パネルの最終位置。自動非表示タスクバーの展開状態の変化検出にも使う。"""
         self._animation: QPropertyAnimation | None = None
         self._cursor_left_at: float | None = None
         """カーソルがパネルの外に出た時刻（`time.monotonic()`）。パネル内にある間は`None`。"""
@@ -136,6 +141,11 @@ class EdgeAutoHideController(QObject):
         """Trueの間は、カーソルが一度端から離れるまでパネルを再表示しない（Escで隠した直後用）。"""
         self._previous_foreground_window: int | None = None
         """パネルを表示する直前の前面ウィンドウ。隠すときにキーボードフォーカスを返す先。"""
+        self._hotkey_opened_at: float | None = None
+        """グローバルホットキーで表示した時刻。フォーカスが移るまで短時間表示を維持する。"""
+
+        self._global_hotkey = GlobalHotkey(self.show_from_hotkey)
+        self._global_hotkey.set_sequence(self._global_hotkey_sequence)
 
         # 隠したパネルは、ウィンドウ自体は表示したまま直前のモニターの端のすぐ外に置いている。
         # モニターの接続・取り外し、解像度・拡大率の変更でその位置が画面内になると、隠したはずの
@@ -147,6 +157,7 @@ class EdgeAutoHideController(QObject):
             app.screenRemoved.connect(self._park_panel_off_screen)
         for screen in QGuiApplication.screens():
             screen.geometryChanged.connect(self._park_panel_off_screen)
+            screen.availableGeometryChanged.connect(self._park_panel_off_screen)
 
         self.set_active(settings.enabled)
 
@@ -174,6 +185,16 @@ class EdgeAutoHideController(QObject):
         return self._restore_focus_on_hide
 
     @property
+    def global_hotkey(self) -> str:
+        """画面端判定を迂回してパネルを強制表示するグローバルホットキー。"""
+        return self._global_hotkey_sequence
+
+    @property
+    def global_hotkey_registered(self) -> bool:
+        """設定されたグローバルホットキーがWindowsへ登録済みかどうか。"""
+        return not self._global_hotkey_sequence or self._global_hotkey.registered
+
+    @property
     def settings(self) -> EdgeModeSettings:
         """現在の設定（有効状態・表示位置・端ごとのパネルサイズ・表示/非表示の待ち時間など）。"""
         return EdgeModeSettings(
@@ -184,6 +205,7 @@ class EdgeAutoHideController(QObject):
             hide_delay_ms=self._hide_delay_ms,
             pause_in_fullscreen=self._pause_in_fullscreen,
             restore_focus_on_hide=self._restore_focus_on_hide,
+            global_hotkey=self._global_hotkey_sequence,
         )
 
     def set_show_delay_ms(self, delay_ms: int) -> None:
@@ -235,6 +257,31 @@ class EdgeAutoHideController(QObject):
         self._restore_focus_on_hide = restore
         self._save_settings()
 
+    def set_global_hotkey(self, sequence: str) -> bool:
+        """強制表示ホットキーを変更する。他アプリと競合する場合は変更せず ``False`` を返す。"""
+        normalized = normalize_hotkey(sequence)
+        if normalized is None:
+            return False
+        if normalized == self._global_hotkey_sequence:
+            return self.global_hotkey_registered
+        if not self._global_hotkey.set_sequence(normalized):
+            return False
+        self._global_hotkey_sequence = normalized
+        self._save_settings()
+        return True
+
+    def show_from_hotkey(self) -> None:
+        """フルスクリーン抑制や画面端判定を迂回し、カーソルのある画面へパネルを表示する。"""
+        if not self._active:
+            return
+        pos = QCursor.pos()
+        if QGuiApplication.screenAt(pos) is None:
+            return
+        self._show_panel(pos)
+        self._hotkey_opened_at = time.monotonic()
+        self._panel.raise_()
+        self._panel.activateWindow()
+
     def set_edge(self, edge: Edge) -> None:
         """監視対象のモニター端を切り替える。"""
         # 型の上ではEdgeに限られるが、設定ファイル由来の値などが渡っても状態を壊さないよう実行時にも確かめる。
@@ -278,6 +325,8 @@ class EdgeAutoHideController(QObject):
         マルチモニター環境では別モニターの実座標と重なってそこに映り込んでしまうことがある。
         """
         self._panel_visible = False
+        self._shown_target_geometry = None
+        self._hotkey_opened_at = None
         self._current_screen = None
         self._panel.setGeometry(self._initial_off_screen_geometry())
         self._panel.show()
@@ -290,6 +339,8 @@ class EdgeAutoHideController(QObject):
         self._timer.stop()
         self._stop_animation()
         self._panel_visible = False
+        self._shown_target_geometry = None
+        self._hotkey_opened_at = None
         self._panel.set_pinned(False)
         self._panel.hide()
 
@@ -300,6 +351,8 @@ class EdgeAutoHideController(QObject):
         次にカーソルが有効な端に来た時点で、`_show_panel`が改めてモニターを判定・プライミングする。
         """
         self._panel_visible = False
+        self._shown_target_geometry = None
+        self._hotkey_opened_at = None
         self._cursor_left_at = None
         self._panel.set_pinned(False)
         self._stop_animation()
@@ -311,6 +364,7 @@ class EdgeAutoHideController(QObject):
     def _on_screen_added(self, screen: QScreen) -> None:
         """モニターが接続されたら、その解像度などの変更も監視したうえで、パネルを隠し直す。"""
         screen.geometryChanged.connect(self._park_panel_off_screen)
+        screen.availableGeometryChanged.connect(self._park_panel_off_screen)
         self._park_panel_off_screen()
 
     @property
@@ -360,6 +414,8 @@ class EdgeAutoHideController(QObject):
             self._update_edge_dwell(pos)
             return
 
+        self._refresh_geometry_for_taskbar()
+
         if self._should_keep_visible(pos):
             self._cursor_left_at = None
             return
@@ -401,6 +457,10 @@ class EdgeAutoHideController(QObject):
         はみ出して表示されうる。`exec()`で開かれたダイアログの間もポーリングは動き続けるため、
         これらを考慮しないと、ダイアログへカーソルを動かしただけで親のパネルが隠れてしまう。
         """
+        if self._hotkey_opened_at is not None:
+            if self._panel.isActiveWindow() or time.monotonic() - self._hotkey_opened_at < 0.75:
+                return True
+            self._hotkey_opened_at = None
         if self._panel.is_pinned() or self._keep_visible_area().contains(pos):
             return True
         if QApplication.activePopupWidget() is not None or QApplication.activeModalWidget() is not None:
@@ -463,7 +523,7 @@ class EdgeAutoHideController(QObject):
         if screen is None:
             return False
         geom = screen.geometry()
-        available = screen.availableGeometry()
+        available = self._available_geometry(screen)
 
         if self._edge == "top":
             at_edge = pos.y() <= geom.top() + _EDGE_MARGIN_PX and available.left() <= pos.x() <= available.right()
@@ -484,6 +544,7 @@ class EdgeAutoHideController(QObject):
         screen_changed = screen is not self._current_screen
         self._current_screen = screen
         target_rect = self._compute_target_geometry()
+        self._shown_target_geometry = target_rect
         if screen_changed:
             # 別モニターに切り替わった場合（起動直後の初回表示を含む）、見えていない間に
             # 新しいモニターの実座標で描画を確定させてから画面外位置へ合わせる。
@@ -502,6 +563,8 @@ class EdgeAutoHideController(QObject):
                 整合性が取れない場合はFalseにして即座に画面外へ移す。
         """
         self._panel_visible = False
+        self._shown_target_geometry = None
+        self._hotkey_opened_at = None
         self._cursor_left_at = None
         if not self._panel.isVisible():
             return
@@ -520,7 +583,7 @@ class EdgeAutoHideController(QObject):
         screen = self._current_screen
         if screen is None:
             return QRect()
-        geom = screen.availableGeometry()  # タスクバー等に被らないよう、作業領域を基準に配置する。
+        geom = self._available_geometry(screen)  # タスクバー等に被らない作業領域を基準に配置する。
         size = self._displayed_panel_size()
 
         if self._edge == "top":
@@ -528,6 +591,23 @@ class EdgeAutoHideController(QObject):
         if self._edge == "left":
             return QRect(geom.left(), geom.top(), size, geom.height())
         return QRect(geom.right() - size + 1, geom.top(), size, geom.height())  # "right"
+
+    @staticmethod
+    def _available_geometry(screen: QScreen) -> QRect:
+        """固定・自動非表示のどちらのタスクバーにも重ならない作業領域を返す。"""
+        screen_geom = screen.geometry()
+        available = screen.availableGeometry()
+        margins = get_auto_hide_taskbar_margins(
+            (screen_geom.left(), screen_geom.top(), screen_geom.right() + 1, screen_geom.bottom() + 1)
+        )
+
+        left = max(available.left(), screen_geom.left() + margins.left)
+        top = max(available.top(), screen_geom.top() + margins.top)
+        right = min(available.right(), screen_geom.right() - margins.right)
+        bottom = min(available.bottom(), screen_geom.bottom() - margins.bottom)
+        if right < left or bottom < top:
+            return available
+        return QRect(left, top, right - left + 1, bottom - top + 1)
 
     def _off_screen_geometry(self, rect: QRect) -> QRect:
         """指定した矩形と同じサイズで、現在のドック端の外側（隠れた位置）に置いた矩形を返す。
@@ -597,7 +677,19 @@ class EdgeAutoHideController(QObject):
         if self._current_screen is None:
             return
         self._stop_animation()
-        self._panel.setGeometry(self._compute_target_geometry())
+        target_rect = self._compute_target_geometry()
+        self._shown_target_geometry = target_rect
+        self._panel.setGeometry(target_rect)
+
+    def _refresh_geometry_for_taskbar(self) -> None:
+        """自動非表示タスクバーの展開・格納に合わせて、表示中パネルの領域を更新する。"""
+        if self._current_screen is None:
+            return
+        target_rect = self._compute_target_geometry()
+        if target_rect == self._shown_target_geometry:
+            return
+        self._shown_target_geometry = target_rect
+        self._animate_geometry(target_rect)
 
     def _on_panel_resize_dragged(self, delta: int) -> None:
         """つまみのドラッグ量に応じてパネルサイズを更新し、その場で即座に反映する。
@@ -641,6 +733,6 @@ class EdgeAutoHideController(QObject):
         """現在表示中の画面から見た、パネルサイズの上限を返す。"""
         if self._current_screen is None:
             return MIN_PANEL_SIZE
-        geom = self._current_screen.availableGeometry()
+        geom = self._available_geometry(self._current_screen)
         dimension = geom.height() if self._edge == "top" else geom.width()
         return max(MIN_PANEL_SIZE, int(dimension * _MAX_PANEL_SIZE_RATIO))
