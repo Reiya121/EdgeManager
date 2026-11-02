@@ -24,13 +24,22 @@ python main\main.py
 python -m pip install --user -r requirements-build.txt
 ```
 
-本体をビルドします。
+開発中の動作確認用EXEは、次のコマンドでビルドします。
 
 ```powershell
 python -m PyInstaller --noconfirm --clean EdgeManager.spec
 ```
 
 生成物は `dist\EdgeManager.exe` です。ビルド時は実行中の EdgeManager を終了してください。
+
+GitHub Releaseへ登録する配布用EXEは、公開予定のバージョンを指定してビルドします。
+
+```powershell
+python -m main.utility.build_release 1.0.1
+```
+
+指定したバージョンと `main/core/version.py` の `APP_VERSION` が異なる場合は、古い
+バージョン情報を埋め込んだEXEを公開しないよう、ビルドを開始せずエラーにします。
 
 ## プラグインの1ファイル化
 
@@ -53,17 +62,22 @@ python -m main.utility.make_icon
 
 ## バージョンの更新手順
 
-1.version.pyを更新
+1. `main/core/version.py` を更新
+
 ```python
 APP_VERSION = "1.0.1"
 ```
 
-2.変更をコミット
+2. 変更をコミット
 
-3.本体EXEをビルドします
+3. 公開予定バージョンを指定して本体EXEをビルド
 
-4.GitHubでタグを作成(v1.0.1)
+```powershell
+python -m main.utility.build_release 1.0.1
+```
 
-5.そのタグからGitHub Releaseを作成し、exeを添付
+4. GitHubで同じバージョンのタグを作成（`v1.0.1`）
 
-6.ReleaseをDraftではなく公開状態へ
+5. そのタグからGitHub Releaseを作成し、`dist/EdgeManager.exe`を添付
+
+6. ReleaseをDraftではなく公開状態へ
