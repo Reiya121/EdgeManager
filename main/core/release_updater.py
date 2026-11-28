@@ -118,11 +118,14 @@ class GitHubReleaseUpdater:
     def install_and_restart(self) -> bool:
         """別プロセスにEXEの置換と再起動を委ねる。"""
         staged = self._staged_update
+        if staged is None or not staged.is_file():
+            logger.warning("適用する更新EXEが見つかりません: %s", staged)
+            return False
         powershell = shutil.which("powershell.exe") or shutil.which("powershell")
-        if staged is None or not staged.is_file() or powershell is None:
+        if powershell is None:
+            logger.warning("更新用のWindows PowerShellが見つかりません。")
             return False
 
-        self._updates_dir.mkdir(parents=True, exist_ok=True)
         script_path = self._updates_dir / "apply_update.ps1"
         updater_log_path = self._updates_dir / "updater.log"
         backup_path = self._executable_path.with_suffix(self._executable_path.suffix + ".old")
@@ -130,17 +133,20 @@ class GitHubReleaseUpdater:
             f".{self._executable_path.stem}.update{self._executable_path.suffix}"
         )
         try:
+            self._updates_dir.mkdir(parents=True, exist_ok=True)
+            script_path.write_text(_UPDATE_SCRIPT, encoding="utf-8-sig")
             # File.Replaceで同一ボリューム上の原子的な置換を行えるよう、先に実行中EXEの隣へコピーする。
             shutil.copy2(staged, replacement_path)
         except OSError:
-            logger.exception("更新EXEを実行中EXEと同じフォルダへ準備できませんでした: %s", replacement_path)
+            logger.exception("更新の適用に必要なファイルを準備できませんでした。")
             return False
-        script_path.write_text(_UPDATE_SCRIPT, encoding="utf-8-sig")
+        # Windows PowerShell は DETACHED_PROCESS で起動するとスクリプトを実行しないことがある。
         creation_flags = (
             getattr(subprocess, "CREATE_NO_WINDOW", 0)
             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-            | getattr(subprocess, "DETACHED_PROCESS", 0)
         )
+        # 再起動先の単体EXEに、終了する旧プロセスの展開先を再利用させない。
+        restart_env = {**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"}
         try:
             subprocess.Popen(
                 [
@@ -166,10 +172,14 @@ class GitHubReleaseUpdater:
                 ],
                 close_fds=True,
                 creationflags=creation_flags,
+                env=restart_env,
             )
         except OSError:
             logger.exception("更新適用プロセスを開始できませんでした。")
-            replacement_path.unlink(missing_ok=True)
+            try:
+                replacement_path.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("更新用の一時EXEを削除できませんでした: %s", replacement_path, exc_info=True)
             return False
         logger.info(
             "更新適用プロセスを開始しました（target=%s, update=%s, log=%s）。",

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -19,6 +20,8 @@ from main.ui.edge_display_controller import EdgeAutoHideController
 from main.ui.plugin_host import PluginHostWidget
 from main.ui.settings_dialog import SettingsDialog
 from main.ui.tray_icon_backend import create_tray_icon_backend
+
+logger = logging.getLogger(__name__)
 
 _APP_NAME = f"Edge Manager v{APP_VERSION}"
 _EDGE_LABELS: tuple[tuple[Edge, str], ...] = (
@@ -409,20 +412,30 @@ class SystemTrayIcon(QtCore.QObject):
         """更新結果を通知し、メニューを再び操作可能にする。"""
         manual = self._manual_update_check
         if result.status is ReleaseUpdateStatus.UPDATE_READY:
-            answer = QtWidgets.QMessageBox.question(
-                None,
+            dialog = QtWidgets.QMessageBox(
+                QtWidgets.QMessageBox.Icon.Question,
                 _APP_NAME,
                 _UPDATE_READY_MESSAGE.format(version=result.version),
-                QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
-                QtWidgets.QMessageBox.StandardButton.Yes,
             )
-            if answer is QtWidgets.QMessageBox.StandardButton.Yes:
+            dialog.setOption(QtWidgets.QMessageBox.Option.DontUseNativeDialog)
+            apply_button = dialog.addButton("今すぐ更新", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+            later_button = dialog.addButton("後で", QtWidgets.QMessageBox.ButtonRole.RejectRole)
+            dialog.setDefaultButton(apply_button)
+            dialog.setEscapeButton(later_button)
+            dialog.exec()
+            if dialog.clickedButton() == apply_button:
+                logger.info("更新の適用が承認されました（version=%s）。", result.version)
                 if self._release_updater is not None and self._release_updater.install_and_restart():
                     app = QtCore.QCoreApplication.instance()
                     if app is not None:
                         app.quit()
                 else:
-                    self._backend.show_message(_APP_NAME, "更新の適用を開始できませんでした。", warning=True)
+                    logger.warning("更新の適用を開始できませんでした（version=%s）。", result.version)
+                    QtWidgets.QMessageBox.warning(
+                        None, _APP_NAME, "更新の適用を開始できませんでした。詳細はアプリのログを確認してください。"
+                    )
+            else:
+                logger.info("更新の適用が見送られました（version=%s）。", result.version)
         elif manual and result.status is ReleaseUpdateStatus.UP_TO_DATE:
             self._backend.show_message(_APP_NAME, "最新版です。")
         elif result.status not in (ReleaseUpdateStatus.UP_TO_DATE, ReleaseUpdateStatus.UNAVAILABLE):
