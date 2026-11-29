@@ -16,7 +16,9 @@ import sys
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import Request
+
+from main.core.update_https import open_update_url
 
 logger = logging.getLogger(__name__)
 
@@ -191,7 +193,7 @@ class GitHubReleaseUpdater:
 
     def _request_json(self, url: str) -> dict[str, Any]:
         request = Request(url, headers=self._headers())
-        with urlopen(request, timeout=self._timeout_seconds) as response:
+        with open_update_url(request, timeout=self._timeout_seconds) as response:
             payload = json.load(response)
         if not isinstance(payload, dict):
             raise ValueError("GitHub API response is not an object")
@@ -224,7 +226,7 @@ class GitHubReleaseUpdater:
         written = 0
 
         try:
-            with urlopen(Request(url, headers=self._headers()), timeout=self._timeout_seconds) as response:
+            with open_update_url(Request(url, headers=self._headers()), timeout=self._timeout_seconds) as response:
                 with partial.open("wb") as output:
                     while chunk := response.read(1024 * 1024):
                         written += len(chunk)

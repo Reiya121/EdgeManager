@@ -14,10 +14,11 @@ import stat
 from typing import Any, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
-from urllib.request import Request, urlopen
+from urllib.request import Request
 import zipfile
 
 from main.core.plugin_loader import PLUGIN_ARCHIVE_SUFFIX, PLUGIN_WIDGET_FILE
+from main.core.update_https import open_update_url
 
 logger = logging.getLogger(__name__)
 
@@ -126,7 +127,7 @@ class GitHubPluginUpdater:
         for page in range(1, _MAX_RELEASE_PAGES + 1):
             query = urlencode({"per_page": 100, "page": page})
             url = f"https://api.github.com/repos/{self._repository}/releases?{query}"
-            with urlopen(Request(url, headers=self._headers()), timeout=self._timeout_seconds) as response:
+            with open_update_url(Request(url, headers=self._headers()), timeout=self._timeout_seconds) as response:
                 payload = json.load(response)
             if not isinstance(payload, list):
                 raise ValueError("GitHub API response is not a list")
@@ -186,7 +187,7 @@ class GitHubPluginUpdater:
         digest = hashlib.sha256()
         written = 0
         try:
-            with urlopen(Request(url, headers=self._headers()), timeout=self._timeout_seconds) as response:
+            with open_update_url(Request(url, headers=self._headers()), timeout=self._timeout_seconds) as response:
                 with partial.open("wb") as output:
                     while chunk := response.read(1024 * 1024):
                         written += len(chunk)

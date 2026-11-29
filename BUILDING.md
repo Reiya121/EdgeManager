@@ -18,7 +18,7 @@ python main\main.py
 
 ## 本体 EXE
 
-初回だけ、現在のWindowsユーザーのPython環境へビルド依存関係を導入します。
+初回と `requirements-build.txt` が更新されたときは、現在のWindowsユーザーのPython環境へビルド依存関係を導入します。
 
 ```powershell
 python -m pip install --user -r requirements-build.txt
