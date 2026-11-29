@@ -19,6 +19,7 @@ class MemoPlugin(EdgeManagerPlugin):
     """「メモ」タブとして、カテゴリ別の進捗メモ機能を提供するプラグイン。"""
 
     DISPLAY_NAME = "メモ"
+    VERSION = "1.0.0"
     ORDER_PRIORITY = 10
     STYLESHEET = WIDGETS_STYLESHEET
 

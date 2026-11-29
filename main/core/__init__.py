@@ -14,6 +14,7 @@ from main.core.paths import APP_ICON_PATH, get_app_data_dir, get_user_plugins_di
 from main.core.plugin import EdgeManagerPlugin
 from main.core.plugin_loader import DiscoveredPlugin, PLUGIN_ARCHIVE_SUFFIX, PluginLoader
 from main.core.plugin_manager import PluginManager
+from main.core.plugin_updater import GitHubPluginUpdater, PluginUpdateResult, PluginUpdateStatus
 from main.core.repository import EdgeModeSettingsRepository, PluginSettingsRepository
 
 __all__ = [
@@ -25,6 +26,9 @@ __all__ = [
     "PluginLoader",
     "PLUGIN_ARCHIVE_SUFFIX",
     "PluginManager",
+    "GitHubPluginUpdater",
+    "PluginUpdateResult",
+    "PluginUpdateStatus",
     "PluginSettingsRepository",
     "get_app_data_dir",
     "get_user_plugins_dir",

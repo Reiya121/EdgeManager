@@ -33,6 +33,7 @@ from main.core.paths import (
     get_user_plugins_dir,
 )
 from main.core.release_updater import GitHubReleaseUpdater
+from main.core.plugin_updater import GitHubPluginUpdater
 from main.core.version import APP_VERSION
 from main.core.plugin_manager import PluginManager
 from main.core.repository import EdgeModeSettingsRepository, PluginSettingsRepository
@@ -100,6 +101,7 @@ def main() -> None:
             frozen=IS_FROZEN,
         )
     )
+    tray.set_plugin_updater(GitHubPluginUpdater("Reiya121/EdgeManager", get_user_plugins_dir()))
     instance_guard.another_instance_started.connect(tray.show_already_running_message)
 
     def _finish_startup() -> None:

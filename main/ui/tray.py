@@ -10,9 +10,10 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from main.core.autostart import AutostartRegistration
 from main.core.models import Edge
-from main.core.paths import get_log_dir
+from main.core.paths import get_log_dir, get_user_plugins_dir
 from main.core.plugin_loader import PLUGIN_WIDGET_FILE
 from main.core.plugin_manager import PluginManager
+from main.core.plugin_updater import GitHubPluginUpdater, PluginUpdateResult, PluginUpdateStatus
 from main.core.repository import EdgeModeSettingsRepository
 from main.core.release_updater import GitHubReleaseUpdater, ReleaseUpdateResult, ReleaseUpdateStatus
 from main.core.version import APP_VERSION
@@ -76,6 +77,25 @@ class _ReleaseUpdateThread(QtCore.QThread):
         self.completed.emit(self._updater.check_and_download())
 
 
+class _PluginUpdateThread(QtCore.QThread):
+    """UIを止めずにプラグインのRelease確認・更新を行う。"""
+
+    completed = QtCore.Signal(object)
+
+    def __init__(
+        self,
+        updater: GitHubPluginUpdater,
+        installed_versions: dict[str, str],
+        parent: QtCore.QObject,
+    ) -> None:
+        super().__init__(parent)
+        self._updater = updater
+        self._installed_versions = installed_versions
+
+    def run(self) -> None:
+        self.completed.emit(self._updater.check_and_install(self._installed_versions))
+
+
 class SystemTrayIcon(QtCore.QObject):
     """エッジ表示ウィジェットをタスクトレイに常駐させ、各種設定をメニューから操作できるようにする。
 
@@ -116,6 +136,9 @@ class SystemTrayIcon(QtCore.QObject):
         self._release_updater: GitHubReleaseUpdater | None = None
         self._update_thread: _ReleaseUpdateThread | None = None
         self._manual_update_check = False
+        self._plugin_updater: GitHubPluginUpdater | None = None
+        self._plugin_update_thread: _PluginUpdateThread | None = None
+        self._manual_plugin_update_check = False
         self._backend.set_tool_tip(_APP_NAME)
 
         # 通知領域の実装はメニューを所有しないため、ここで参照を保持し続ける。
@@ -214,6 +237,7 @@ class SystemTrayIcon(QtCore.QObject):
         self._build_plugin_menu()
         self._build_plugin_dirs_menu()
         self._update_status_indicator()
+        self._start_plugin_update(manual=False)
 
     def set_release_updater(self, updater: GitHubReleaseUpdater) -> None:
         """Release更新を有効化し、起動後に一度だけ自動確認する。"""
@@ -222,6 +246,10 @@ class SystemTrayIcon(QtCore.QObject):
         self._update_action.setEnabled(available)
         if available:
             QtCore.QTimer.singleShot(1000, lambda: self._start_release_update(manual=False))
+
+    def set_plugin_updater(self, updater: GitHubPluginUpdater) -> None:
+        """プラグインのGitHub Release更新を有効化する。"""
+        self._plugin_updater = updater
 
     def show_already_running_message(self) -> None:
         """多重起動しようとした際に、既に起動中であることをトレイの通知で知らせる。"""
@@ -256,13 +284,20 @@ class SystemTrayIcon(QtCore.QObject):
             action.setEnabled(False)
 
         for plugin_id, discovered in discovered_plugins.items():
-            action = self._plugin_menu.addAction(discovered.plugin_class.DISPLAY_NAME)
+            label = f"{discovered.plugin_class.DISPLAY_NAME} (v{discovered.plugin_class.VERSION})"
+            action = self._plugin_menu.addAction(label)
             action.setCheckable(True)
             action.setChecked(self._plugin_manager.is_enabled(plugin_id))
             action.toggled.connect(lambda checked, pid=plugin_id: self._on_plugin_toggled(pid, checked))
 
         # プラグインが1つも見つからない場合でも、フォルダへ追加した後に再読み込みできるようにする。
         self._plugin_menu.addSeparator()
+        self._plugin_update_action = self._plugin_menu.addAction(
+            "更新を確認", lambda: self._start_plugin_update(manual=True)
+        )
+        self._plugin_update_action.setEnabled(
+            self._plugin_updater is not None and self._plugin_update_thread is None and bool(discovered_plugins)
+        )
         self._plugin_menu.addAction("再読み込み", self._reload_plugins)
 
     def _build_plugin_dirs_menu(self) -> None:
@@ -333,6 +368,53 @@ class SystemTrayIcon(QtCore.QObject):
         """読み込み・生成に失敗したプラグインを、ログの場所と合わせて警告の通知で知らせる。"""
         message = _PLUGIN_FAILED_MESSAGE_FORMAT.format(names="、".join(names), log_dir=get_log_dir())
         self._backend.show_message(_APP_NAME, message, warning=True)
+
+    def _start_plugin_update(self, *, manual: bool) -> None:
+        """インストール済みプラグインの更新確認をバックグラウンドで開始する。"""
+        if self._plugin_updater is None or self._plugin_manager is None or self._plugin_update_thread is not None:
+            return
+        versions = self._plugin_manager.plugin_versions_in(get_user_plugins_dir())
+        self._manual_plugin_update_check = manual
+        thread = _PluginUpdateThread(self._plugin_updater, versions, self)
+        self._plugin_update_thread = thread
+        if hasattr(self, "_plugin_update_action"):
+            self._plugin_update_action.setEnabled(False)
+        thread.completed.connect(self._on_plugin_update_completed)
+        thread.finished.connect(self._on_plugin_update_thread_finished)
+        thread.finished.connect(thread.deleteLater)
+        thread.start()
+
+    def _on_plugin_update_completed(self, result: PluginUpdateResult) -> None:
+        """更新済みプラグインを再読み込みし、結果を通知する。"""
+        if result.status is PluginUpdateStatus.UPDATED:
+            assert self._plugin_host is not None
+            self._plugin_host.reload_plugins()
+            self._build_plugin_menu()
+            self._build_plugin_dirs_menu()
+            changes = "、".join(
+                f"{item.plugin_id} {item.old_version} → {item.new_version}" for item in result.updated
+            )
+            message = f"プラグインを更新しました: {changes}"
+            if result.errors:
+                message += "\n一部の更新に失敗しました: " + "、".join(result.errors)
+            self._backend.show_message(_APP_NAME, message, warning=bool(result.errors))
+        elif self._manual_plugin_update_check and result.status in (
+            PluginUpdateStatus.UP_TO_DATE,
+            PluginUpdateStatus.NO_PLUGINS,
+        ):
+            message = "プラグインは最新版です。" if result.status is PluginUpdateStatus.UP_TO_DATE else (
+                "自動更新対象のプラグインがありません。"
+            )
+            self._backend.show_message(_APP_NAME, message)
+        elif result.status is PluginUpdateStatus.ERROR:
+            details = result.message or "、".join(result.errors) or "詳細はログを確認してください。"
+            self._backend.show_message(_APP_NAME, f"プラグインの更新に失敗しました。\n{details}", warning=True)
+
+    def _on_plugin_update_thread_finished(self) -> None:
+        """プラグイン更新スレッドを解放する。"""
+        self._plugin_update_thread = None
+        if hasattr(self, "_plugin_update_action") and self._plugin_manager is not None:
+            self._plugin_update_action.setEnabled(bool(self._plugin_manager.discovered_plugins))
 
     def _on_active_toggled(self, checked: bool) -> None:
         """エッジ自動表示の有効/無効切り替えをコントローラーへ反映する。
@@ -449,7 +531,7 @@ class SystemTrayIcon(QtCore.QObject):
 
     def _quit(self) -> None:
         """アプリケーションを終了する。"""
-        if self._update_thread is not None:
+        if self._update_thread is not None or self._plugin_update_thread is not None:
             self._backend.show_message(_APP_NAME, "更新確認が終わってから終了してください。")
             return
         app = QtCore.QCoreApplication.instance()

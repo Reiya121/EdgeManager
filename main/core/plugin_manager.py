@@ -125,6 +125,28 @@ class PluginManager:
             self._enabled_ids.discard(plugin_id)
         self._settings_repository.save_enabled(sorted(self._enabled_ids))
 
+    def plugin_versions_in(self, plugin_dir: Path) -> dict[str, str]:
+        """指定した既定フォルダから読み込まれたプラグインのIDとバージョンを返す。
+
+        追加登録された開発用・共有フォルダのプラグインを自動更新で上書きしないため、
+        読み込み元が ``plugin_dir`` 直下のフォルダまたは ``.emplugin`` であるものだけを返す。
+        """
+        root = plugin_dir.resolve()
+        versions: dict[str, str] = {}
+        for plugin_id, discovered in self._discovered.items():
+            archive_path = (root / f"{plugin_id}.emplugin").resolve()
+            widget_path = (root / plugin_id / "plugin_widget.py").resolve()
+            try:
+                source_path = discovered.path.resolve()
+            except OSError:
+                continue
+            if source_path not in (archive_path, widget_path):
+                continue
+            version = discovered.plugin_class.VERSION
+            if isinstance(version, str):
+                versions[plugin_id] = version
+        return versions
+
     def tab_order(self) -> list[str]:
         """有効化されたプラグインを、表示すべき順序（タブの並び順）で返す。
 

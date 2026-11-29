@@ -20,6 +20,7 @@ class DictionaryPlugin(EdgeManagerPlugin):
     """「備忘録」タブとして、タグ付きメモ辞書機能を提供するプラグイン。"""
 
     DISPLAY_NAME = "備忘録"
+    VERSION = "1.0.0"
     ORDER_PRIORITY = 20
     STYLESHEET = WIDGETS_STYLESHEET + DIALOGS_STYLESHEET
 

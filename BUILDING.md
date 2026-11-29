@@ -51,6 +51,26 @@ python -m main.utility.pack_plugin --all plugins
 
 生成物は既定で `dist\plugins\<プラグインID>.emplugin` です。EdgeManagerは従来のフォルダ形式と `.emplugin` の両方を読み込めます。1件だけ作る場合は、例えば `python -m main.utility.pack_plugin plugins\memo` とします。
 
+### プラグインのバージョンとRelease
+
+各プラグインクラスの `VERSION` に、`1.0.0` 形式のバージョンを設定します。
+
+```python
+class MemoPlugin(EdgeManagerPlugin):
+    DISPLAY_NAME = "メモ"
+    VERSION = "1.0.0"
+```
+
+GitHub Releaseは次の規約で公開します。ここで使うプラグイン名は表示名ではなく、フォルダ名・ファイル名と同じプラグインIDです。
+
+- Release名: `Plugin <プラグインID> v<バージョン>`（例: `Plugin memo v1.0.0`）
+- 添付ファイル: `<プラグインID>.emplugin`（例: `memo.emplugin`）
+- DraftおよびPrereleaseではなく、公開Releaseにする
+
+タグ名はGitHubリポジトリ内で一意なら任意ですが、`plugin-<プラグインID>-v<バージョン>`（例: `plugin-memo-v1.0.0`）を推奨します。
+
+EdgeManagerは起動時にReleaseを確認し、新しいバージョンがあれば既定のユーザープラグイン置き場へ自動的にダウンロードして再読み込みします。トレイの「プラグイン → 更新を確認」から手動確認もできます。追加登録したフォルダ内のプラグインは、開発中のコードや共有フォルダを意図せず変更しないよう自動更新の対象外です。
+
 ## アイコンの再生成
 
 `main/resources/icon.svg` を変更した場合に実行します。Pillow も必要です。

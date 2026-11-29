@@ -268,6 +268,7 @@ from main.core import EdgeManagerPlugin
 ```python
 class EdgeManagerPlugin(QWidget):
     DISPLAY_NAME: str = "プラグイン"
+    VERSION: str = "0.0.0"
     ORDER_PRIORITY: int = 999
     STYLESHEET: str = ""
 
@@ -1550,6 +1551,8 @@ python -m main.utility.pack_plugin plugins\quick_phrase
 
 **更新**: `.emplugin` または各コードファイルを上書きし、「プラグイン → 再読み込み」を押す。`.emplugin` は保存データと別ファイルなので、差し替えてもデータは維持される。従来形式を `%APPDATA%\EdgeManager\plugins\` に置いた場合、**フォルダごと削除してから入れ直すと保存データも消える**（[7.1節](#71-保存先)）。
 
+GitHub Releasesを使って自動更新する場合は、プラグインクラスに `VERSION = "1.0.0"` のようなSemantic Versionを設定する。Release名を `Plugin <プラグインID> v1.0.0`、添付ファイル名を `<プラグインID>.emplugin` にして公開すると、既定のユーザープラグイン置き場にインストールされたものは起動時に更新される。例は `Plugin quick_phrase v1.0.0` と `quick_phrase.emplugin`。追加登録したフォルダは自動更新されない。
+
 **削除**: トレイでチェックを外して無効化してから、`.emplugin` または従来形式のフォルダを削除する。`.emplugin` を削除しても、同じ場所のプラグインID名フォルダにある保存データは残る。従来形式ではコードと保存データが同じフォルダにあるため、フォルダの削除でデータも消える。
 
 **配布物に含めないもの**: `__pycache__`、テストコード、開発用スクリプト、開発中に作ったデータファイル。
@@ -1562,6 +1565,7 @@ python -m main.utility.pack_plugin plugins\quick_phrase
 
 - [ ] フォルダ名（プラグインID）が半角英小文字・数字・`_` のスネークケースになっている
 - [ ] フォルダ直下に `plugin_widget.py` があり、`EdgeManagerPlugin` のサブクラスが1つだけ定義されている
+- [ ] プラグインクラスの `VERSION` が `1.0.0` 形式で更新されている
 - [ ] 複数ファイルの場合、`__init__.py` があり、フォルダ内の参照はすべて相対import
 - [ ] 配布時は `pack_plugin` で `.emplugin` を作り、それ単体を探索フォルダに置いて読み込める
 - [ ] 本体からの import は `main.core` / `main.ui` からだけ

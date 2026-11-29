@@ -25,6 +25,7 @@ class ClipboardHistoryPlugin(EdgeManagerPlugin):
     """
 
     DISPLAY_NAME = "クリップボード履歴"
+    VERSION = "1.0.0"
     ORDER_PRIORITY = 50
     STYLESHEET = WIDGETS_STYLESHEET
 

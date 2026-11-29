@@ -26,6 +26,7 @@ class GraphMemoPlugin(EdgeManagerPlugin):
     """
 
     DISPLAY_NAME = "シナリオエディタ"
+    VERSION = "1.0.0"
     ORDER_PRIORITY = 40
     STYLESHEET = THEME_STYLESHEET
 

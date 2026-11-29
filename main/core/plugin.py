@@ -38,6 +38,8 @@ class EdgeManagerPlugin(QWidget):
 
     DISPLAY_NAME: str = "プラグイン"
     """トレイメニューやタブに表示される名前。プラグインごとに上書きする。"""
+    VERSION: str = "0.0.0"
+    """プラグインのSemantic Version。GitHub Releasesからの自動更新に使用する。"""
     ORDER_PRIORITY: int = 999
     """タブ順番の優先度（値が小さいほど先頭に並ぶ）。"""
     STYLESHEET: str = ""
