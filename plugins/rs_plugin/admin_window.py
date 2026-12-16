@@ -67,7 +67,8 @@ class RsAdminWindow(QWidget):
         self._tabs.addTab(RsAttendanceSummaryPage(repository, now), "勤怠まとめ")
         self._tabs.addTab(item_page, "品目・タブ")
         self._tabs.addTab(user_page, "ユーザー")
-        self._tabs.addTab(RsSettingsPage(settings_repository, sync_service), "設定")
+        self._settings_page = RsSettingsPage(settings_repository, sync_service)
+        self._tabs.addTab(self._settings_page, "設定")
         self._tabs.currentChanged.connect(self.reload_current_page)
 
         layout = QVBoxLayout(self)
@@ -77,6 +78,11 @@ class RsAdminWindow(QWidget):
     # ====================
     # Public
     # ====================
+    def connect_google(self) -> None:
+        """設定タブを出し、Google ログインを始める。"""
+        self._tabs.setCurrentWidget(self._settings_page)
+        self._settings_page.connect_google()
+
     def reload_current_page(self) -> None:
         """表示中の画面を最新の内容にする。他の画面は、切り替えて表示したときに読み直す。"""
         page = self._tabs.currentWidget()

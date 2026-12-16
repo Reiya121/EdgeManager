@@ -51,6 +51,16 @@ python -m main.utility.pack_plugin --all plugins
 
 生成物は既定で `dist\plugins\<プラグインID>.emplugin` です。EdgeManagerは従来のフォルダ形式と `.emplugin` の両方を読み込めます。1件だけ作る場合は、例えば `python -m main.utility.pack_plugin plugins\memo` とします。
 
+### R.S. プラグインの限定配布
+
+作成者のPCで Google スプレッドシートへの接続を済ませてから、次のコマンドを実行します。
+
+```powershell
+python -m main.utility.pack_rs_plugin
+```
+
+`dist\rs-private\rs_plugin.emplugin` には接続先IDと OAuth クライアント情報が入ります。Git には登録せず、関係者にだけ渡してください。利用者はファイルを置いたフォルダを EdgeManager の「追加のプラグインフォルダ」に登録し、R.S. タブで「Google アカウントで接続」を押します。利用者の Google アカウントには共有シートの編集権限が必要です。OAuth の公開ステータスが「テスト中」の場合は、そのアカウントをテストユーザーにも追加します。
+
 ### プラグインのバージョンとRelease
 
 各プラグインクラスの `VERSION` に、`1.0.0` 形式のバージョンを設定します。

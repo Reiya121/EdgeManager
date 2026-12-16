@@ -11,6 +11,9 @@ __pycache__/
 build/
 develop-eggs/
 dist/
+# Private R.S. plugin package and its extracted OAuth setup
+rs_plugin.emplugin
+rs_google_setup.json
 downloads/
 eggs/
 .eggs/

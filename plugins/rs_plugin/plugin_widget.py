@@ -8,7 +8,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
-from edge_manager.core import EdgeManagerPlugin
+from main.core import EdgeManagerPlugin
 
 from .constants import DATABASE_FILE_NAME, PLUGIN_NAME, SETTINGS_FILE_NAME, SYNC_CONFIG_FILE_NAME
 from .database import RsDatabase, RsDatabaseError
@@ -30,6 +30,7 @@ class RsPlugin(EdgeManagerPlugin):
     """
 
     DISPLAY_NAME = PLUGIN_NAME
+    VERSION = "1.1.0"
     ORDER_PRIORITY = 70
     STYLESHEET = WIDGETS_STYLESHEET
 

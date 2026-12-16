@@ -9,11 +9,22 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 from typing import Any
+from urllib.parse import quote, urlencode
 
-from edge_manager.core import read_json_object, write_json_object
+from main.core import read_json_object, write_json_object
 
 from .constants import SYNC_FORMAT_VERSION, SYNC_SHEET_PREFIX
+from .google_api import (
+    GoogleApiError,
+    GoogleApiSession,
+    GoogleClientCredentials,
+    authorize,
+    load_client_credentials,
+    protect_secret,
+    unprotect_secret,
+)
 from .sync import SheetBatch, SyncRow
 
 logger = logging.getLogger(__name__)
@@ -23,6 +34,20 @@ _FOLDER_INFO_FILE_NAME = "info.json"
 _FOLDER_SHEET_SUFFIX = ".jsonl"
 _FORMAT_VERSION_KEY = "format_version"
 _INFO_NOTE = "R.S.プラグインの共有データです。このフォルダのファイルを編集・削除しないでください。"
+_STORE_TYPE_KEY = "type"
+_FOLDER_STORE_TYPE = "folder"
+_GOOGLE_STORE_TYPE = "google_sheets"
+_GOOGLE_SPREADSHEET_ID_KEY = "google_spreadsheet_id"
+_GOOGLE_SPREADSHEET_TITLE_KEY = "google_spreadsheet_title"
+_GOOGLE_ACCOUNT_EMAIL_KEY = "google_account_email"
+_GOOGLE_CLIENT_ID_KEY = "google_client_id"
+_GOOGLE_CLIENT_SECRET_KEY = "google_client_secret"
+_GOOGLE_REFRESH_TOKEN_KEY = "google_refresh_token"
+_GOOGLE_INFO_SHEET = "情報"
+_GOOGLE_DEFAULT_TITLE = "EdgeManager R.S. 共有"
+GOOGLE_SETUP_FILE_NAME = "rs_google_setup.json"
+_SHEETS_API = "https://sheets.googleapis.com/v4/spreadsheets"
+_SPREADSHEET_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{20,}")
 
 
 class RsSyncStoreError(Exception):
@@ -132,7 +157,7 @@ class RsFolderStore(RsSyncStore):
 
     def to_config(self) -> dict[str, Any]:
         """接続設定の項目を返す。"""
-        return {_FOLDER_KEY: str(self._folder)}
+        return {_STORE_TYPE_KEY: _FOLDER_STORE_TYPE, _FOLDER_KEY: str(self._folder)}
 
     def has_data(self) -> bool:
         """いずれかのPCの変更が書き込まれているかどうかを返す。"""
@@ -218,10 +243,366 @@ class RsFolderStore(RsSyncStore):
             )
 
 
+class RsGoogleSheetsStore(RsSyncStore):
+    """Google アカウントで認証し、1つのスプレッドシートを共有先にする。"""
+
+    def __init__(
+        self,
+        spreadsheet_id: str,
+        spreadsheet_title: str,
+        account_email: str,
+        credentials: GoogleClientCredentials,
+        refresh_token: str,
+        access_token: str = "",
+        expires_at: float = 0.0,
+        protected_client_secret: str = "",
+        protected_refresh_token: str = "",
+    ) -> None:
+        """初期化。"""
+        self._spreadsheet_id = spreadsheet_id
+        self._spreadsheet_title = spreadsheet_title
+        self._account_email = account_email
+        self._credentials = credentials
+        self._refresh_token = refresh_token
+        self._protected_client_secret = protected_client_secret or protect_secret(credentials.client_secret)
+        self._protected_refresh_token = protected_refresh_token or protect_secret(refresh_token)
+        self._session = GoogleApiSession(credentials, refresh_token, access_token, expires_at)
+
+    # ====================
+    # Public
+    # ====================
+    @classmethod
+    def authorize(cls, client_json_path: Path, spreadsheet_reference: str) -> RsGoogleSheetsStore:
+        """ブラウザで Google アカウントに接続し、利用するシートを開くか新規作成する。"""
+        try:
+            authorization = authorize(load_client_credentials(client_json_path))
+            session = GoogleApiSession(
+                authorization.credentials,
+                authorization.refresh_token,
+                authorization.access_token,
+                authorization.expires_at,
+            )
+            spreadsheet_id = parse_spreadsheet_id(spreadsheet_reference)
+            if spreadsheet_reference.strip() and not spreadsheet_id:
+                raise GoogleApiError("Google スプレッドシートの URL または ID を確認してください。")
+            created = not spreadsheet_id
+            if spreadsheet_id:
+                metadata = _spreadsheet_metadata(session, spreadsheet_id)
+            else:
+                metadata = _create_spreadsheet(session, _GOOGLE_DEFAULT_TITLE)
+                spreadsheet_id = _required_string(metadata, "spreadsheetId", "作成したスプレッドシートの ID")
+            properties = metadata.get("properties")
+            title = properties.get("title") if isinstance(properties, dict) else None
+            spreadsheet_title = title if isinstance(title, str) and title else spreadsheet_id
+            store = cls(
+                spreadsheet_id,
+                spreadsheet_title,
+                authorization.account_email,
+                authorization.credentials,
+                authorization.refresh_token,
+                authorization.access_token,
+                authorization.expires_at,
+            )
+            if created:
+                store._write_info()
+            return store
+        except GoogleApiError as error:
+            raise RsSyncStoreError(str(error)) from error
+
+    @classmethod
+    def from_config(cls, config: Mapping[str, Any]) -> RsGoogleSheetsStore:
+        """保存済みの接続設定から共有先を作る。"""
+        try:
+            spreadsheet_id = _config_string(config, _GOOGLE_SPREADSHEET_ID_KEY)
+            client_id = _config_string(config, _GOOGLE_CLIENT_ID_KEY)
+            protected_secret = _config_string(config, _GOOGLE_CLIENT_SECRET_KEY)
+            protected_refresh = _config_string(config, _GOOGLE_REFRESH_TOKEN_KEY)
+            credentials = GoogleClientCredentials(client_id, unprotect_secret(protected_secret))
+            refresh_token = unprotect_secret(protected_refresh)
+        except GoogleApiError as error:
+            raise RsSyncStoreError(str(error)) from error
+        title = config.get(_GOOGLE_SPREADSHEET_TITLE_KEY)
+        email = config.get(_GOOGLE_ACCOUNT_EMAIL_KEY)
+        return cls(
+            spreadsheet_id,
+            title if isinstance(title, str) else spreadsheet_id,
+            email if isinstance(email, str) else "",
+            credentials,
+            refresh_token,
+            protected_client_secret=protected_secret,
+            protected_refresh_token=protected_refresh,
+        )
+
+    @property
+    def spreadsheet_id(self) -> str:
+        """共有先のスプレッドシート ID。"""
+        return self._spreadsheet_id
+
+    @property
+    def spreadsheet_title(self) -> str:
+        """共有先のスプレッドシート名。"""
+        return self._spreadsheet_title
+
+    @property
+    def account_email(self) -> str:
+        """接続した Google アカウントのメールアドレス。"""
+        return self._account_email
+
+    @property
+    def identity(self) -> str:
+        """共有先を表す文字列。アカウントが違っても同じシートなら同じ共有先とみなす。"""
+        return f"google_sheets:{self._spreadsheet_id}"
+
+    @property
+    def description(self) -> str:
+        """画面に表示する共有先の名前。"""
+        account = f" / {self._account_email}" if self._account_email else ""
+        return f"Google: {self._spreadsheet_title}{account}"
+
+    def to_config(self) -> dict[str, Any]:
+        """接続設定の項目を返す。更新トークンとクライアント秘密情報は DPAPI で保護する。"""
+        return {
+            _STORE_TYPE_KEY: _GOOGLE_STORE_TYPE,
+            _GOOGLE_SPREADSHEET_ID_KEY: self._spreadsheet_id,
+            _GOOGLE_SPREADSHEET_TITLE_KEY: self._spreadsheet_title,
+            _GOOGLE_ACCOUNT_EMAIL_KEY: self._account_email,
+            _GOOGLE_CLIENT_ID_KEY: self._credentials.client_id,
+            _GOOGLE_CLIENT_SECRET_KEY: self._protected_client_secret,
+            _GOOGLE_REFRESH_TOKEN_KEY: self._protected_refresh_token,
+        }
+
+    def has_data(self) -> bool:
+        """いずれかの PC のシートに変更があるかどうかを返す。"""
+        try:
+            titles = self._pc_titles()
+            if not titles:
+                return False
+            ranges = [f"{_a1_title(title)}!A1:D1" for title in titles]
+            result = self._batch_get(ranges)
+            return any(value_range.get("values") for value_range in result.get("valueRanges", []))
+        except GoogleApiError as error:
+            raise RsSyncStoreError(str(error)) from error
+
+    def prepare(self, own_title: str) -> None:
+        """形式情報とこの PC のシートを用意する。"""
+        try:
+            titles = self._all_titles()
+            if _GOOGLE_INFO_SHEET in titles:
+                self._check_info()
+            else:
+                self._add_sheet(_GOOGLE_INFO_SHEET)
+                self._write_info()
+                titles.add(_GOOGLE_INFO_SHEET)
+            if own_title not in titles:
+                self._add_sheet(own_title)
+        except GoogleApiError as error:
+            raise RsSyncStoreError(str(error)) from error
+
+    def read(self, positions: Mapping[str, int], limit: int) -> StoreRead:
+        """各 PC のシートを、前回の続きから合計 `limit` 行以内で読む。"""
+        try:
+            titles = self._pc_titles()
+            if not titles or limit <= 0:
+                return StoreRead([], has_more=False)
+            per_sheet = max(1, limit // len(titles))
+            requests: list[tuple[str, int, int]] = []
+            ranges: list[str] = []
+            for title in titles:
+                start = max(0, positions.get(title, 0))
+                end = start + per_sheet
+                requests.append((title, start, end))
+                ranges.append(f"{_a1_title(title)}!A{start + 1}:D{end}")
+            value_ranges = self._batch_get(ranges).get("valueRanges", [])
+            batches: list[SheetBatch] = []
+            has_more = False
+            for index, (title, start, _end) in enumerate(requests):
+                value_range = value_ranges[index] if index < len(value_ranges) and isinstance(value_ranges[index], dict) else {}
+                raw_rows = value_range.get("values", [])
+                rows = raw_rows if isinstance(raw_rows, list) else []
+                if rows:
+                    batches.append(SheetBatch(title, rows, start + len(rows)))
+                if len(rows) == per_sheet:
+                    has_more = True
+            return StoreRead(batches, has_more)
+        except GoogleApiError as error:
+            raise RsSyncStoreError(str(error)) from error
+
+    def append(self, own_title: str, rows: Sequence[SyncRow]) -> None:
+        """この PC のシート末尾に変更を追記する。"""
+        if not rows:
+            return
+        try:
+            range_text = quote(f"{_a1_title(own_title)}!A:D", safe="")
+            query = urlencode({"valueInputOption": "RAW", "insertDataOption": "INSERT_ROWS"})
+            self._session.request_json(
+                "POST",
+                f"{_SHEETS_API}/{quote(self._spreadsheet_id, safe='')}/values/{range_text}:append?{query}",
+                {"majorDimension": "ROWS", "values": [row.to_values() for row in rows]},
+            )
+        except GoogleApiError as error:
+            raise RsSyncStoreError(str(error)) from error
+
+    # ====================
+    # Private
+    # ====================
+    def _all_titles(self) -> set[str]:
+        """スプレッドシート内の全シート名を返す。"""
+        metadata = _spreadsheet_metadata(self._session, self._spreadsheet_id)
+        return set(_sheet_titles(metadata))
+
+    def _pc_titles(self) -> list[str]:
+        """PC ごとのシート名を名前順で返す。"""
+        return sorted(title for title in self._all_titles() if title.startswith(SYNC_SHEET_PREFIX))
+
+    def _check_info(self) -> None:
+        """共有先の形式の版を確認する。"""
+        result = self._batch_get([f"{_a1_title(_GOOGLE_INFO_SHEET)}!A1:B2"])
+        value_ranges = result.get("valueRanges", [])
+        values = value_ranges[0].get("values", []) if value_ranges and isinstance(value_ranges[0], dict) else []
+        version: int | None = None
+        for row in values if isinstance(values, list) else []:
+            if isinstance(row, list) and len(row) >= 2 and row[0] == _FORMAT_VERSION_KEY:
+                try:
+                    version = int(row[1])
+                except (TypeError, ValueError):
+                    version = None
+        if version is None:
+            raise GoogleApiError("Google スプレッドシートの「情報」シートを読み取れません。直接編集されていないか確認してください。")
+        if version > SYNC_FORMAT_VERSION:
+            raise GoogleApiError(
+                f"共有先は、このプラグインより新しい形式です（版: {version}）。プラグインを更新してください。"
+            )
+        if version < SYNC_FORMAT_VERSION:
+            raise GoogleApiError(
+                f"共有先は古い形式です（版: {version}）。対応する移行機能が無いため、新しいシートを作成してください。"
+            )
+
+    def _write_info(self) -> None:
+        """形式の版と注意書きを「情報」シートへ書く。"""
+        range_text = quote(f"{_a1_title(_GOOGLE_INFO_SHEET)}!A1:B2", safe="")
+        query = urlencode({"valueInputOption": "RAW"})
+        self._session.request_json(
+            "PUT",
+            f"{_SHEETS_API}/{quote(self._spreadsheet_id, safe='')}/values/{range_text}?{query}",
+            {
+                "majorDimension": "ROWS",
+                "values": [[_FORMAT_VERSION_KEY, str(SYNC_FORMAT_VERSION)], ["note", _INFO_NOTE]],
+            },
+        )
+
+    def _add_sheet(self, title: str) -> None:
+        """シートを1枚追加する。"""
+        self._session.request_json(
+            "POST",
+            f"{_SHEETS_API}/{quote(self._spreadsheet_id, safe='')}:batchUpdate",
+            {"requests": [{"addSheet": {"properties": {"title": title}}}]},
+        )
+
+    def _batch_get(self, ranges: Sequence[str]) -> dict[str, Any]:
+        """複数の範囲を1回で読み取る。"""
+        query = urlencode(
+            [("ranges", range_text) for range_text in ranges]
+            + [("majorDimension", "ROWS"), ("valueRenderOption", "UNFORMATTED_VALUE")]
+        )
+        return self._session.request_json(
+            "GET", f"{_SHEETS_API}/{quote(self._spreadsheet_id, safe='')}/values:batchGet?{query}"
+        )
+
+
 def store_from_config(config: Mapping[str, Any]) -> RsSyncStore | None:
     """接続設定の項目から共有先を作る。共有先の指定が無ければ`None`。"""
+    if config.get(_STORE_TYPE_KEY) == _GOOGLE_STORE_TYPE:
+        try:
+            return RsGoogleSheetsStore.from_config(config)
+        except RsSyncStoreError:
+            logger.warning("保存した Google の接続設定を読み込めませんでした", exc_info=True)
+            return None
     folder = config.get(_FOLDER_KEY)
     return RsFolderStore(Path(folder)) if isinstance(folder, str) and folder else None
+
+
+def packaged_google_setup() -> tuple[Path, str] | None:
+    """配布ファイルから OAuth 設定のパスと既存の共有先 ID を得る。"""
+    path = Path(__file__).with_name(GOOGLE_SETUP_FILE_NAME)
+    data = read_json_object(path)
+    spreadsheet_id = data.get(_GOOGLE_SPREADSHEET_ID_KEY)
+    if isinstance(spreadsheet_id, str) and _SPREADSHEET_ID_PATTERN.fullmatch(spreadsheet_id):
+        return path, spreadsheet_id
+    return None
+
+
+def export_google_setup(config: Mapping[str, Any]) -> dict[str, Any]:
+    """接続済みPCの設定から、利用者が自分で認証するための配布用情報を作る。"""
+    if config.get(_STORE_TYPE_KEY) != _GOOGLE_STORE_TYPE or config.get("connected") is not True:
+        raise GoogleApiError("このPCで Google スプレッドシートに接続してから配布ファイルを作成してください。")
+    spreadsheet_id = _config_string(config, _GOOGLE_SPREADSHEET_ID_KEY)
+    if not _SPREADSHEET_ID_PATTERN.fullmatch(spreadsheet_id):
+        raise GoogleApiError("保存されている共有先 ID が不正です。")
+    return {
+        _GOOGLE_SPREADSHEET_ID_KEY: spreadsheet_id,
+        "installed": {
+            "client_id": _config_string(config, _GOOGLE_CLIENT_ID_KEY),
+            "client_secret": unprotect_secret(_config_string(config, _GOOGLE_CLIENT_SECRET_KEY)),
+        },
+    }
+
+
+def parse_spreadsheet_id(reference: str) -> str:
+    """Google スプレッドシートの URL または ID から ID を取り出す。空欄なら空文字を返す。"""
+    text = reference.strip()
+    if not text:
+        return ""
+    marker = "/spreadsheets/d/"
+    candidate = text.split(marker, 1)[1].split("/", 1)[0] if marker in text else text
+    return candidate if _SPREADSHEET_ID_PATTERN.fullmatch(candidate) else ""
+
+
+def _spreadsheet_metadata(session: GoogleApiSession, spreadsheet_id: str) -> dict[str, Any]:
+    """スプレッドシート名とシート名のメタデータを取得する。"""
+    query = urlencode({"fields": "spreadsheetId,properties(title),sheets(properties(sheetId,title))"})
+    return session.request_json("GET", f"{_SHEETS_API}/{quote(spreadsheet_id, safe='')}?{query}")
+
+
+def _create_spreadsheet(session: GoogleApiSession, title: str) -> dict[str, Any]:
+    """「情報」シートを持つスプレッドシートを新規作成する。"""
+    return session.request_json(
+        "POST",
+        _SHEETS_API,
+        {"properties": {"title": title}, "sheets": [{"properties": {"title": _GOOGLE_INFO_SHEET}}]},
+    )
+
+
+def _sheet_titles(metadata: Mapping[str, Any]) -> list[str]:
+    """メタデータから有効なシート名を取り出す。"""
+    result: list[str] = []
+    sheets = metadata.get("sheets", [])
+    for sheet in sheets if isinstance(sheets, list) else []:
+        properties = sheet.get("properties") if isinstance(sheet, dict) else None
+        title = properties.get("title") if isinstance(properties, dict) else None
+        if isinstance(title, str):
+            result.append(title)
+    return result
+
+
+def _a1_title(title: str) -> str:
+    """シート名を A1 記法で安全に引用する。"""
+    return f"'{title.replace(chr(39), chr(39) * 2)}'"
+
+
+def _required_string(document: Mapping[str, Any], key: str, label: str) -> str:
+    """辞書の必須文字列を取り出す。"""
+    value = document.get(key)
+    if not isinstance(value, str) or not value:
+        raise GoogleApiError(f"Google から {label} を受け取れませんでした。")
+    return value
+
+
+def _config_string(config: Mapping[str, Any], key: str) -> str:
+    """接続設定の必須文字列を取り出す。"""
+    value = config.get(key)
+    if not isinstance(value, str) or not value:
+        raise GoogleApiError("保存した Google の接続設定が不足しています。もう一度接続してください。")
+    return value
 
 
 def _read_lines(path: Path, start: int, limit: int) -> tuple[list[bytes], int]:

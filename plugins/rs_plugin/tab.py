@@ -33,6 +33,7 @@ from .repository import RsRepository
 from .settings import RsSettingsRepository
 from .sync import SyncKind
 from .sync_service import RsSyncService
+from .sync_store import packaged_google_setup
 from .widgets import (
     ITEM_CELL_MIN_WIDTH,
     RsClockOutDialog,
@@ -103,11 +104,16 @@ class RsTab(QWidget):
         self._recorded: _RecordedSale | None = None
         self._open_attendance: OpenAttendance | None = None
         self._admin_window: RsAdminWindow | None = None
+        self._has_google_setup = packaged_google_setup() is not None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         layout.addWidget(self._make_top_bar())
+        self._google_join_button = QPushButton("Google アカウントで接続")
+        self._google_join_button.setProperty("primary", True)
+        self._google_join_button.clicked.connect(self._join_google)
+        layout.addWidget(self._google_join_button)
         # 上の帯は幅に余裕が無いため、共有先へ送れていないときの警告は、その下に1行で出す
         self._sync_label = QLabel()
         self._sync_label.setObjectName("rsSyncWarning")
@@ -129,6 +135,7 @@ class RsTab(QWidget):
         self._reload_users()
         self._reload_items()
         self._refresh_admin_button()
+        self._refresh_google_join_button()
         self._refresh_attendance()
         self._refresh_total()
 
@@ -474,6 +481,25 @@ class RsTab(QWidget):
         self._admin_window.raise_()
         self._admin_window.activateWindow()
 
+    def _join_google(self) -> None:
+        """初回の共有接続を管理者メニューの設定に引き継ぐ。"""
+        if not self._can_open_admin_window():
+            return
+        self._open_admin_window()
+        if self._admin_window is not None:
+            self._admin_window.connect_google()
+
+    def _refresh_google_join_button(self) -> None:
+        """配布先PCの初回接続ボタンを表示する。"""
+        status = self._sync_service.status()
+        self._google_join_button.setVisible(
+            self._has_google_setup
+            and not self._settings_repository.settings.hide_admin_menu
+            and not self._users
+            and status.store is None
+        )
+        self._google_join_button.setEnabled(not status.is_busy)
+
     def _reload_admin_window(self) -> None:
         """管理者メニューを開いたまま記録したときに、表示中の画面へ反映する。"""
         if self._admin_window is not None and self._admin_window.isVisible():
@@ -502,6 +528,7 @@ class RsTab(QWidget):
         self._sync_label.setText(f"共有先に送れていない変更が {status.unsent_count}件 あります")
         self._sync_label.setToolTip(status.error or "しばらくの間、共有先と同期できていません。")
         self._sync_label.setVisible(status.is_stale)
+        self._refresh_google_join_button()
 
 
 def _to_content(user: User | None, lines: Sequence[SaleLine]) -> _SaleContent | None:

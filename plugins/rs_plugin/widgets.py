@@ -50,7 +50,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from edge_manager.ui import (
+from main.ui import (
     ACCENT,
     BORDER,
     BORDER_HOVER,

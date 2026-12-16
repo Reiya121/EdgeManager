@@ -12,7 +12,7 @@ from typing import Any
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from edge_manager.core import read_json_object, write_json_object
+from main.core import read_json_object, write_json_object
 
 from .background import BackgroundRunner
 from .constants import (

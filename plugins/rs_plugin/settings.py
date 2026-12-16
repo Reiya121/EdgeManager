@@ -7,7 +7,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from edge_manager.core import read_json_object, write_json_object
+from main.core import read_json_object, write_json_object
 
 from .models import CopyFormat
 

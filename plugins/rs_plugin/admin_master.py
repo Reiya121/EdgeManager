@@ -496,8 +496,13 @@ class RsSettingsPage(QWidget):
         layout = QVBoxLayout(self)
         layout.setSpacing(16)
         layout.addLayout(form)
-        layout.addWidget(RsSyncSection(sync_service))
+        self._sync_section = RsSyncSection(sync_service)
+        layout.addWidget(self._sync_section)
         layout.addStretch(1)
+
+    def connect_google(self) -> None:
+        """共有欄で Google ログインを始める。"""
+        self._sync_section.connect_google()
 
     # ====================
     # Private
