@@ -48,8 +48,8 @@ logger = logging.getLogger(__name__)
 _TOP_BAR_HEIGHT = 44
 _BOTTOM_BAR_HEIGHT = 56
 
-_SaleContent = tuple[str, tuple[tuple[str, int, int], ...]]
-"""取引の内容が同じかどうかの比較に使う値。(ユーザーID, (品目ID, 単価, 数量)の並び)。"""
+_SaleContent = tuple[str, tuple[tuple[str, str, int, int], ...]]
+"""取引の内容が同じかどうかの比較に使う値。(ユーザーID, (品目ID, 名称, 単価, 数量)の並び)。"""
 
 
 class RecordChoice(Enum):
@@ -151,7 +151,8 @@ class RsTab(QWidget):
         self._user_combo = RsUserCombo()
         self._user_combo.setPlaceholderText("ユーザーを選択")
         self._user_combo.setMinimumWidth(110)
-        self._user_combo.currentIndexChanged.connect(self._on_user_changed)
+        # 検索欄へ文字を入力しただけでは選択変更にせず、候補を確定したときだけ切り替える
+        self._user_combo.activated.connect(self._on_user_changed)
 
         self._clock_in_button = QPushButton("出勤")
         self._clock_in_button.clicked.connect(self._clock_in)
@@ -237,7 +238,7 @@ class RsTab(QWidget):
 
     def _reload_items(self) -> None:
         """有効な品目を品目タブごとに並べ直す。"""
-        quantities = {cell.item.item_id: cell.quantity() for cell in self._cells}
+        states = {cell.item.item_id: (cell.quantity(), cell.price_index()) for cell in self._cells}
         current_index = self._item_tabs.currentIndex()
         while self._item_tabs.count():
             page = self._item_tabs.widget(0)
@@ -246,24 +247,32 @@ class RsTab(QWidget):
 
         self._cells = []
         items = self._repository.list_items(active_only=True)
+        user = self._current_user()
+        rank = user.rank if user is not None else 0
         for tab in self._repository.list_tabs():
-            page = self._make_item_page(tab, [item for item in items if item.tab_id == tab.tab_id], quantities)
+            if rank < tab.min_rank:
+                continue
+            page = self._make_item_page(tab, [item for item in items if item.tab_id == tab.tab_id], states)
             # タブの見出しでは「&」がショートカットの指定として扱われるため、文字として表示させる
             self._item_tabs.addTab(page, tab.name.replace("&", "&&"))
         self._item_tabs.setCurrentIndex(max(0, min(current_index, self._item_tabs.count() - 1)))
         self._pages.setCurrentWidget(self._item_tabs if self._cells else self._guide_label)
 
-    def _make_item_page(self, tab: ItemTab, items: Sequence[Item], quantities: dict[str, int]) -> QWidget:
+    def _make_item_page(
+        self, tab: ItemTab, items: Sequence[Item], states: dict[str, tuple[int, int]]
+    ) -> QWidget:
         """1つの品目タブの中身（品目の入力欄を幅いっぱいに並べたもの）を作る。
 
         Args:
-            quantities: 品目IDごとの、作り直す前に入力されていた数量。
+            states: 品目IDごとの、作り直す前に入力されていた数量と価格選択位置。
         """
         content = QWidget()
         layout = RsFlowLayout(ITEM_CELL_MIN_WIDTH, tab.item_columns, margin=6, parent=content)
         for item in items:
-            cell = RsItemCell(item)
-            cell.set_quantity(quantities.get(item.item_id, 0))
+            cell = RsItemCell(item, self._settings_repository.settings.amount_display)
+            quantity, price_index = states.get(item.item_id, (0, 0))
+            cell.set_price_index(price_index)
+            cell.set_quantity(quantity)
             cell.quantity_changed.connect(self._refresh_total)
             layout.addWidget(cell)
             self._cells.append(cell)
@@ -292,7 +301,9 @@ class RsTab(QWidget):
     def _refresh_total(self) -> None:
         """合計額と、記録の状態の表示を更新する。"""
         lines = self._current_lines()
-        self._total_button.setText(f"合計 {format_yen(total_amount(lines))}")
+        self._total_button.setText(
+            f"合計 {format_yen(total_amount(lines), self._settings_repository.settings.amount_display)}"
+        )
         if self._recorded is None:
             self._set_status("")
         elif self._recorded.is_voided:
@@ -386,6 +397,7 @@ class RsTab(QWidget):
         if self._admin_window is not None and not self._can_open_admin_window():
             # 開いたまま別のユーザーに替わっても、そのユーザーが操作できないようにする
             self._admin_window.close()
+        self._reload_items()
         self._refresh_attendance()
         self._refresh_total()
 
@@ -474,6 +486,7 @@ class RsTab(QWidget):
             self._admin_window.master_changed.connect(self.reload_master)
             self._admin_window.sales_changed.connect(self._on_sales_changed)
             self._admin_window.attendance_changed.connect(self._refresh_attendance)
+            self._admin_window.settings_changed.connect(self._on_settings_changed)
         if self._admin_window.isMinimized():
             self._admin_window.showNormal()
         else:
@@ -512,6 +525,11 @@ class RsTab(QWidget):
             self._recorded = replace(self._recorded, is_voided=is_voided)
         self._refresh_total()
 
+    def _on_settings_changed(self) -> None:
+        """金額表示の設定を品目と合計へ反映する。"""
+        self._reload_items()
+        self._refresh_total()
+
     def _on_remote_changed(self, kinds: set[SyncKind]) -> None:
         """ほかのPCの変更を反映したときに、変わった記録の表示を読み直す。"""
         if SyncKind.MASTER in kinds:
@@ -535,4 +553,4 @@ def _to_content(user: User | None, lines: Sequence[SaleLine]) -> _SaleContent | 
     """取引の内容を、同じかどうか比べられる値にする。ユーザーが未選択なら`None`。"""
     if user is None:
         return None
-    return user.user_id, tuple((line.item_id, line.unit_price, line.quantity) for line in lines)
+    return user.user_id, tuple((line.item_id, line.name, line.unit_price, line.quantity) for line in lines)

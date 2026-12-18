@@ -23,6 +23,13 @@ class CopyFormat(str, Enum):
     DETAIL = "detail"
 
 
+class AmountDisplay(str, Enum):
+    """画面上の金額の表示形式。コピーする値には影響しない。"""
+
+    FULL = "full"
+    COMPACT = "compact"
+
+
 class PeriodUnit(Enum):
     """集計や一覧に表示する期間の長さ。"""
 
@@ -73,6 +80,16 @@ class ItemTab:
     name: str
     item_columns: int | None
     """品目を並べる列数。`None`なら、パネルの幅と品目の数に合わせて自動で決める。"""
+    min_rank: int
+    """このタブを表示できる最低Rank。"""
+
+
+@dataclass(frozen=True)
+class ItemPrice:
+    """品目で選択できる項目名と価格。"""
+
+    name: str
+    price: int
 
 
 @dataclass(frozen=True)
@@ -81,9 +98,16 @@ class ItemDraft:
 
     tab_id: str
     name: str
-    price: int
+    prices: tuple[ItemPrice, ...]
+    """選択できる価格。最低1件を持つ。"""
     input_type: InputType
+    max_quantity: int
     is_active: bool
+
+    @property
+    def price(self) -> int:
+        """既定（先頭）の単価。単一価格だった旧形式との互換用でもある。"""
+        return self.prices[0].price
 
 
 @dataclass(frozen=True)

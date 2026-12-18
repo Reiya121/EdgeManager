@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import date, datetime
 from decimal import Decimal
+import json
 import sqlite3
 import uuid
 
@@ -17,6 +18,7 @@ from .models import (
     InputType,
     Item,
     ItemDraft,
+    ItemPrice,
     ItemSales,
     ItemTab,
     OpenAttendance,
@@ -116,7 +118,12 @@ class RsRepository:
         """品目タブを並び順に返す。"""
         with self._database.connect() as connection:
             rows = connection.execute(f"SELECT * FROM tabs WHERE {_VISIBLE_TAB} ORDER BY sort_order, tab_id").fetchall()
-        return [ItemTab(tab_id=row["tab_id"], name=row["name"], item_columns=row["item_columns"]) for row in rows]
+        return [
+            ItemTab(
+                tab_id=row["tab_id"], name=row["name"], item_columns=row["item_columns"], min_rank=row["min_rank"]
+            )
+            for row in rows
+        ]
 
     def add_tab(self, name: str) -> str:
         """品目タブを末尾に追加し、そのIDを返す。"""
@@ -140,6 +147,14 @@ class RsRepository:
         with self._writing() as connection:
             connection.execute(
                 "UPDATE tabs SET item_columns = ?, is_deleted = 0 WHERE tab_id = ?", (item_columns, tab_id)
+            )
+            self._recorder.record(connection, "tabs", tab_id)
+
+    def set_tab_min_rank(self, tab_id: str, min_rank: int) -> None:
+        """品目タブを表示できる最低Rankを変更する。"""
+        with self._writing() as connection:
+            connection.execute(
+                "UPDATE tabs SET min_rank = ?, is_deleted = 0 WHERE tab_id = ?", (min_rank, tab_id)
             )
             self._recorder.record(connection, "tabs", tab_id)
 
@@ -173,10 +188,21 @@ class RsRepository:
         item_id = _new_id()
         with self._writing() as connection:
             connection.execute(
-                "INSERT INTO items (item_id, tab_id, name, price, input_type, is_active, sort_order)"
-                " SELECT ?, ?, ?, ?, ?, ?, COALESCE(MAX(sort_order), -1) + 1 FROM items"
+                "INSERT INTO items"
+                " (item_id, tab_id, name, price, price_options, input_type, max_quantity, is_active, sort_order)"
+                " SELECT ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(MAX(sort_order), -1) + 1 FROM items"
                 " WHERE tab_id = ? AND is_deleted = 0",
-                (item_id, draft.tab_id, draft.name, draft.price, draft.input_type.value, draft.is_active, draft.tab_id),
+                (
+                    item_id,
+                    draft.tab_id,
+                    draft.name,
+                    draft.price,
+                    _encode_prices(draft.prices),
+                    draft.input_type.value,
+                    draft.max_quantity,
+                    draft.is_active,
+                    draft.tab_id,
+                ),
             )
             self._recorder.record(connection, "items", item_id)
         return item_id
@@ -185,7 +211,8 @@ class RsRepository:
         """品目の内容を変更する。別のタブへ移した場合は、移動先の末尾に並べる。"""
         with self._writing() as connection:
             connection.execute(
-                "UPDATE items SET name = :name, price = :price, input_type = :input_type, is_active = :is_active,"
+                "UPDATE items SET name = :name, price = :price, price_options = :price_options,"
+                " input_type = :input_type, max_quantity = :max_quantity, is_active = :is_active,"
                 " tab_id = :tab_id, sort_order = CASE WHEN tab_id = :tab_id THEN sort_order"
                 " ELSE (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM items WHERE tab_id = :tab_id AND is_deleted = 0)"
                 " END WHERE item_id = :item_id",
@@ -194,7 +221,9 @@ class RsRepository:
                     "tab_id": draft.tab_id,
                     "name": draft.name,
                     "price": draft.price,
+                    "price_options": _encode_prices(draft.prices),
                     "input_type": draft.input_type.value,
+                    "max_quantity": draft.max_quantity,
                     "is_active": draft.is_active,
                 },
             )
@@ -583,7 +612,34 @@ def _to_item(row: sqlite3.Row) -> Item:
         item_id=row["item_id"],
         tab_id=row["tab_id"],
         name=row["name"],
-        price=row["price"],
+        prices=_decode_prices(row["price_options"], row["price"]),
         input_type=InputType(row["input_type"]),
+        max_quantity=row["max_quantity"],
         is_active=bool(row["is_active"]),
     )
+
+
+def _encode_prices(prices: Sequence[ItemPrice]) -> str:
+    """価格選択肢を同期しやすいJSON文字列にする。"""
+    return json.dumps(
+        [{"name": option.name, "price": option.price} for option in prices],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+def _decode_prices(text: str, legacy_price: int) -> tuple[ItemPrice, ...]:
+    """価格選択肢を復元する。旧データや壊れた値は従来の単価1件として扱う。"""
+    try:
+        values = json.loads(text)
+        prices = tuple(
+            ItemPrice(str(value["name"]), int(value["price"]))
+            for value in values
+            if isinstance(value, dict)
+            and isinstance(value.get("name"), str)
+            and isinstance(value.get("price"), int)
+            and value["price"] >= 0
+        )
+    except (TypeError, ValueError, json.JSONDecodeError):
+        prices = ()
+    return prices or (ItemPrice("", legacy_price),)

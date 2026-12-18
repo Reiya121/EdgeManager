@@ -9,7 +9,7 @@ from typing import Any
 
 from main.core import read_json_object, write_json_object
 
-from .models import CopyFormat
+from .models import AmountDisplay, CopyFormat
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +21,8 @@ class RsSettings:
     hide_admin_menu: bool = False
     """管理者メニューを開くボタンを隠すかどうか。切り替える画面は無く、設定ファイルを直接編集して変える。"""
     copy_format: CopyFormat = CopyFormat.AMOUNT
+    amount_display: AmountDisplay = AmountDisplay.FULL
+    """画面上の金額を全桁で出すか、万円・億円へ自動変換するか。"""
     last_user_id: str | None = None
     """最後に選んだユーザー。次回の起動時に選択しておく。"""
 
@@ -32,6 +34,7 @@ class RsSettings:
         return {
             "hide_admin_menu": self.hide_admin_menu,
             "copy_format": self.copy_format.value,
+            "amount_display": self.amount_display.value,
             "last_user_id": self.last_user_id,
         }
 
@@ -41,10 +44,14 @@ class RsSettings:
         default = cls()
         hide_admin_menu = data.get("hide_admin_menu")
         copy_format = data.get("copy_format")
+        amount_display = data.get("amount_display")
         last_user_id = data.get("last_user_id")
         return cls(
             hide_admin_menu=hide_admin_menu if isinstance(hide_admin_menu, bool) else default.hide_admin_menu,
             copy_format=next((member for member in CopyFormat if member.value == copy_format), default.copy_format),
+            amount_display=next(
+                (member for member in AmountDisplay if member.value == amount_display), default.amount_display
+            ),
             last_user_id=last_user_id if isinstance(last_user_id, str) else default.last_user_id,
         )
 
@@ -88,6 +95,11 @@ class RsSettingsRepository:
         """
         self._settings = replace(self._settings, copy_format=copy_format)
         self._save("copy_format", copy_format.value)
+
+    def save_amount_display(self, amount_display: AmountDisplay) -> None:
+        """画面上の金額表示を変更して保存する。"""
+        self._settings = replace(self._settings, amount_display=amount_display)
+        self._save("amount_display", amount_display.value)
 
     def save_last_user_id(self, user_id: str | None) -> None:
         """最後に選んだユーザーを保存する。

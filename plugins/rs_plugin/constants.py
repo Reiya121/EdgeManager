@@ -14,10 +14,12 @@ SETTINGS_FILE_NAME = "settings.json"
 SYNC_CONFIG_FILE_NAME = "sync.json"
 """共有の接続設定を保存するファイル名（プラグイン専用のデータフォルダ内）。ほかのPCとは共有しない。"""
 
-MAX_QUANTITY = 999
-"""1品目に入力できる数量の上限。"""
-MAX_AMOUNT_DIGITS = 8
-"""単価として入力できる最大桁数。"""
+DEFAULT_MAX_QUANTITY = 999
+"""品目を追加したときの数量上限。"""
+MAX_QUANTITY = 999_999
+"""1品目に設定できる数量上限。単価との積がSQLiteの整数範囲に収まる値にする。"""
+MAX_AMOUNT_DIGITS = 12
+"""単価として入力できる最大桁数。1000億（100,000,000,000）以上を扱える。"""
 
 MAX_RANK = 4
 """ユーザーのRankの上限（下限は0）。"""

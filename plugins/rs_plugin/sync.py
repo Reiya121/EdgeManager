@@ -131,7 +131,13 @@ _TABLES: dict[str, _TableSpec] = {
     "tabs": _TableSpec(
         "tab_id",
         SyncKind.MASTER,
-        {"name": _TEXT, "sort_order": _INT, "item_columns": _NULLABLE_INT, "is_deleted": _INT},
+        {
+            "name": _TEXT,
+            "sort_order": _INT,
+            "item_columns": _NULLABLE_INT,
+            "min_rank": _INT,
+            "is_deleted": _INT,
+        },
     ),
     "items": _TableSpec(
         "item_id",
@@ -140,7 +146,9 @@ _TABLES: dict[str, _TableSpec] = {
             "tab_id": _TEXT,
             "name": _TEXT,
             "price": _INT,
+            "price_options": _TEXT,
             "input_type": _TEXT,
+            "max_quantity": _INT,
             "sort_order": _INT,
             "is_active": _INT,
             "is_deleted": _INT,
@@ -421,6 +429,16 @@ def _write_record(connection: sqlite3.Connection, row: SyncRow) -> None:
         return
     if not isinstance(data, dict):
         raise _InvalidRowError("内容が項目の一覧になっていません")
+    # 版1.1以前のPCが送った行には新しい列が無い。既定値を補い、既存の共有先をそのまま移行できるようにする。
+    if row.table_name == "tabs":
+        current = connection.execute("SELECT min_rank FROM tabs WHERE tab_id = ?", (row.record_id,)).fetchone()
+        data.setdefault("min_rank", current["min_rank"] if current is not None else 0)
+    elif row.table_name == "items":
+        current = connection.execute(
+            "SELECT price_options, max_quantity FROM items WHERE item_id = ?", (row.record_id,)
+        ).fetchone()
+        data.setdefault("price_options", current["price_options"] if current is not None else "[]")
+        data.setdefault("max_quantity", current["max_quantity"] if current is not None else 999)
     values = [_checked(data, column, types) for column, types in spec.columns.items()]
     columns = [spec.id_column, *spec.columns]
     updates = ", ".join(f"{column} = excluded.{column}" for column in spec.columns)

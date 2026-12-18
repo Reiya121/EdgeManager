@@ -31,6 +31,8 @@ class RsAdminWindow(QWidget):
     """取引を取り消したとき、または取り消しを解除したときに発火する。"""
     attendance_changed = Signal()
     """勤務を追加・編集・削除したときに発火する。"""
+    settings_changed = Signal()
+    """画面表示に関わる設定を変更したときに発火する。"""
 
     def __init__(
         self,
@@ -68,6 +70,7 @@ class RsAdminWindow(QWidget):
         self._tabs.addTab(item_page, "品目・タブ")
         self._tabs.addTab(user_page, "ユーザー")
         self._settings_page = RsSettingsPage(settings_repository, sync_service)
+        self._settings_page.settings_changed.connect(self.settings_changed)
         self._tabs.addTab(self._settings_page, "設定")
         self._tabs.currentChanged.connect(self.reload_current_page)
 

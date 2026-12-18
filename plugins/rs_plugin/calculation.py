@@ -7,7 +7,7 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
-from .models import Attendance, CopyFormat, Period, PeriodUnit, SaleLine, UserWork
+from .models import AmountDisplay, Attendance, CopyFormat, Period, PeriodUnit, SaleLine, UserWork
 
 _WEEKDAY_NAMES = "月火水木金土日"
 
@@ -17,9 +17,21 @@ def total_amount(lines: Iterable[SaleLine]) -> int:
     return sum(line.amount for line in lines)
 
 
-def format_yen(amount: int) -> str:
-    """金額を、桁区切りと「円」を付けた表示用の文字列にする。"""
+def format_yen(amount: int, display: AmountDisplay = AmountDisplay.FULL) -> str:
+    """金額を表示用の文字列にする。省略表示でもコピー用の値は別に全桁で作る。"""
+    if display is AmountDisplay.COMPACT:
+        absolute = abs(amount)
+        if absolute >= 100_000_000:
+            return f"{_trim_decimal(Decimal(amount) / Decimal(100_000_000))}億円"
+        if absolute >= 10_000:
+            return f"{_trim_decimal(Decimal(amount) / Decimal(10_000))}万円"
     return f"{amount:,}円"
+
+
+def _trim_decimal(value: Decimal) -> str:
+    """小数第2位までに丸め、末尾の0を除いた桁区切り表記にする。"""
+    rounded = value.quantize(Decimal("0.01"), ROUND_HALF_UP)
+    return f"{rounded:,.2f}".rstrip("0").rstrip(".")
 
 
 def format_copy_text(lines: Sequence[SaleLine], copy_format: CopyFormat) -> str:

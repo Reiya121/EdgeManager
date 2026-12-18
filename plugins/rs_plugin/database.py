@@ -10,7 +10,7 @@ import sqlite3
 
 logger = logging.getLogger(__name__)
 
-_SCHEMA_VERSION = 5
+_SCHEMA_VERSION = 6
 """テーブル構成の版。データベースの`user_version`に記録する。"""
 
 _BUSY_TIMEOUT_SEC = 10.0
@@ -51,6 +51,7 @@ CREATE TABLE tabs (
     name         TEXT    NOT NULL,
     sort_order   INTEGER NOT NULL DEFAULT 0,
     item_columns INTEGER CHECK (item_columns >= 1),
+    min_rank     INTEGER NOT NULL DEFAULT 0 CHECK (min_rank BETWEEN 0 AND 4),
     is_deleted   INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted IN (0, 1))
 );
 
@@ -59,7 +60,9 @@ CREATE TABLE items (
     tab_id     TEXT    NOT NULL REFERENCES tabs (tab_id),
     name       TEXT    NOT NULL,
     price      INTEGER NOT NULL CHECK (price >= 0),
+    price_options TEXT NOT NULL DEFAULT '[]',
     input_type TEXT    NOT NULL CHECK (input_type IN ('checkbox', 'quantity')),
+    max_quantity INTEGER NOT NULL DEFAULT 999 CHECK (max_quantity BETWEEN 1 AND 999999),
     sort_order INTEGER NOT NULL DEFAULT 0,
     is_active  INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
     is_deleted INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted IN (0, 1))
@@ -198,6 +201,12 @@ DROP TABLE temp.tab_ids;
 DROP TABLE temp.item_ids;
 DROP TABLE temp.sale_ids;
 {_INDEXES}{_SYNC_TABLES}""",
+    # タブごとの最低Rank、品目ごとの数量上限、複数の価格選択肢を持てるようにした
+    5: """
+ALTER TABLE tabs ADD COLUMN min_rank INTEGER NOT NULL DEFAULT 0 CHECK (min_rank BETWEEN 0 AND 4);
+ALTER TABLE items ADD COLUMN price_options TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE items ADD COLUMN max_quantity INTEGER NOT NULL DEFAULT 999 CHECK (max_quantity BETWEEN 1 AND 999999);
+""",
 }
 """古い版のデータベースを、1つ次の版にするSQL。キーは変更前の版。"""
 

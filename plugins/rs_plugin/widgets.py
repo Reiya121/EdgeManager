@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QCheckBox,
     QComboBox,
+    QCompleter,
     QDateTimeEdit,
     QDialog,
     QFrame,
@@ -65,14 +66,13 @@ from main.ui import (
 )
 
 from .calculation import format_yen
-from .constants import MAX_QUANTITY
-from .models import InputType, Item, SaleLine
+from .models import AmountDisplay, InputType, Item, ItemPrice, SaleLine
 
 ITEM_CELL_MIN_WIDTH = 160
 """品目1つ分の最小の幅。単価が長く、これでは収まらない品目がある場合は、レイアウトが広げる。"""
 _ITEM_CELL_HEIGHT = 66
 _STEP_BUTTON_SIZE = 26
-_QUANTITY_EDIT_WIDTH = 44
+_QUANTITY_EDIT_WIDTH = 58
 _DATE_TIME_FORMAT = "yyyy/MM/dd HH:mm"
 _NUMERIC_ALIGNMENT = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
 
@@ -139,6 +139,17 @@ RsDateTimeEdit {{
 }}
 RsDateTimeEdit:focus {{ border-color: {ACCENT}; }}
 RsDateTimeEdit:disabled {{ color: {TEXT_DISABLED}; }}
+/* 無効な入力欄は背景と枠も落とし、操作できないことを明確にする。 */
+RsFormDialog QLineEdit:disabled {{
+    background-color: {SURFACE};
+    border-color: {SURFACE};
+    color: {TEXT_DISABLED};
+}}
+RsFormDialog QLabel:disabled {{ color: {TEXT_DISABLED}; }}
+QLabel#rsPriceError {{
+    color: {DANGER_TEXT};
+    font-size: 11px;
+}}
 /* 本体のテーマは無効な強調ボタンの色を指定しておらず、押せるように見えるため指定する。 */
 RsFormDialog QPushButton[primary="true"]:disabled, RsClockOutDialog QPushButton[primary="true"]:disabled {{
     background-color: {SURFACE};
@@ -269,12 +280,40 @@ class RsUserCombo(QComboBox):
     なってしまわないようにする（一覧を開いている間のスクロールには影響しない）。
     """
 
+    def __init__(self, parent: QWidget | None = None) -> None:
+        """検索入力と、人数が多くても見渡しやすい一覧を設定する。"""
+        super().__init__(parent)
+        self.setEditable(True)
+        self.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.setMaxVisibleItems(20)
+        completer = self.completer()
+        completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+        completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        if self.lineEdit() is not None:
+            self.lineEdit().setPlaceholderText("名前を入力して検索")
+
     # ====================
     # Override
     # ====================
     def wheelEvent(self, event: QWheelEvent) -> None:
         """選択を変えずに、親へ任せる。"""
         event.ignore()
+
+    def showPopup(self) -> None:
+        """長い名前が切れにくい幅で、候補一覧を開く。"""
+        width = max(
+            self.width(),
+            min(
+                420,
+                max(
+                    (self.fontMetrics().horizontalAdvance(self.itemText(i)) + 40 for i in range(self.count())),
+                    default=0,
+                ),
+            ),
+        )
+        self.view().setMinimumWidth(width)
+        super().showPopup()
 
 
 class _RsNumericEdit(QLineEdit):
@@ -371,21 +410,25 @@ class RsItemCell(QFrame):
 
     quantity_changed = Signal()
 
-    def __init__(self, item: Item, parent: QWidget | None = None) -> None:
+    def __init__(
+        self, item: Item, amount_display: AmountDisplay = AmountDisplay.FULL, parent: QWidget | None = None
+    ) -> None:
         """初期化。"""
         super().__init__(parent)
         self._item = item
+        self._amount_display = amount_display
         self._checkbox: RsCheckBox | None = None
         self._quantity_edit: RsNumberEdit | None = None
-        self.setFixedHeight(_ITEM_CELL_HEIGHT)
+        self._price_combo: QComboBox | None = None
+        self.setFixedHeight(_ITEM_CELL_HEIGHT + (28 if len(item.prices) > 1 else 0))
 
         # 単価は途中で切れると別の金額に見えるため、省略せずに幅を確保する
-        price_label = QLabel(format_yen(item.price))
-        price_label.setProperty("dim", True)
+        self._price_label = QLabel()
+        self._price_label.setProperty("dim", True)
 
         input_row = QHBoxLayout()
         input_row.setSpacing(2)
-        input_row.addWidget(price_label, 1)
+        input_row.addWidget(self._price_label, 1)
         if item.input_type is InputType.CHECKBOX:
             self._add_checkbox(input_row)
         else:
@@ -395,7 +438,14 @@ class RsItemCell(QFrame):
         layout.setContentsMargins(8, 4, 6, 4)
         layout.setSpacing(2)
         layout.addWidget(RsElidedLabel(item.name))
+        if len(item.prices) > 1:
+            self._price_combo = QComboBox()
+            for option in item.prices:
+                self._price_combo.addItem(option.name or "（名称なし）", option.price)
+            self._price_combo.currentIndexChanged.connect(self._on_price_changed)
+            layout.addWidget(self._price_combo)
         layout.addLayout(input_row)
+        self._refresh_price_label()
 
     # ====================
     # Public
@@ -418,13 +468,23 @@ class RsItemCell(QFrame):
             self._checkbox.setChecked(quantity > 0)
             return
         assert self._quantity_edit is not None
-        self._quantity_edit.set_value(max(0, min(quantity, MAX_QUANTITY)))
+        self._quantity_edit.set_value(max(0, min(quantity, self._item.max_quantity)))
+
+    def price_index(self) -> int:
+        """選択中の価格の位置を返す。"""
+        return self._price_combo.currentIndex() if self._price_combo is not None else 0
+
+    def set_price_index(self, index: int) -> None:
+        """価格の位置を、選べる範囲内で設定する。"""
+        if self._price_combo is not None:
+            self._price_combo.setCurrentIndex(max(0, min(index, self._price_combo.count() - 1)))
 
     def to_sale_line(self) -> SaleLine:
         """現在の入力を、取引の内訳1行分にする。"""
-        return SaleLine(
-            item_id=self._item.item_id, name=self._item.name, unit_price=self._item.price, quantity=self.quantity()
-        )
+        option = self._selected_price()
+        has_named_choice = len(self._item.prices) > 1 and bool(option.name)
+        name = f"{self._item.name}（{option.name}）" if has_named_choice else self._item.name
+        return SaleLine(item_id=self._item.item_id, name=name, unit_price=option.price, quantity=self.quantity())
 
     # ====================
     # Override
@@ -452,7 +512,7 @@ class RsItemCell(QFrame):
 
     def _add_quantity_controls(self, row: QHBoxLayout) -> None:
         """「−」ボタン・数量欄・「＋」ボタンを`row`に追加する。"""
-        self._quantity_edit = RsNumberEdit(len(str(MAX_QUANTITY)))
+        self._quantity_edit = RsNumberEdit(len(str(self._item.max_quantity)))
         self._quantity_edit.setFixedSize(_QUANTITY_EDIT_WIDTH, _STEP_BUTTON_SIZE)
         self._quantity_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._quantity_edit.textChanged.connect(self._on_changed)
@@ -462,16 +522,32 @@ class RsItemCell(QFrame):
         row.addWidget(self._make_step_button("＋", 1))
 
     def _make_step_button(self, text: str, step: int) -> QPushButton:
-        """押すたびに数量を`step`だけ変えるボタンを作る（押し続けると連続で変わる）。"""
+        """押すたびに数量を`step`だけ変えるボタンを作る。長押しでは連続入力しない。"""
         button = QPushButton(text)
         button.setFixedSize(_STEP_BUTTON_SIZE, _STEP_BUTTON_SIZE)
-        button.setAutoRepeat(True)
+        button.setAutoRepeat(False)
         button.clicked.connect(lambda: self.set_quantity(self.quantity() + step))
         return button
 
     def _on_changed(self) -> None:
         """入力の有無を見た目に反映し、変更を通知する。"""
+        if self._quantity_edit is not None and self._quantity_edit.value() > self._item.max_quantity:
+            self._quantity_edit.set_value(self._item.max_quantity)
+            return
         set_style_property(self, "rsSelected", self.quantity() > 0)
+        self.quantity_changed.emit()
+
+    def _selected_price(self) -> ItemPrice:
+        """選択中の価格を返す。"""
+        return self._item.prices[self.price_index()]
+
+    def _refresh_price_label(self) -> None:
+        """選択中の価格を表示する。"""
+        self._price_label.setText(format_yen(self._selected_price().price, self._amount_display))
+
+    def _on_price_changed(self) -> None:
+        """価格選択を合計へ反映する。"""
+        self._refresh_price_label()
         self.quantity_changed.emit()
 
 

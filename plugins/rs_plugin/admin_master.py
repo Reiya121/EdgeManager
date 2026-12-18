@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 import logging
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -16,7 +16,9 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidgetItem,
     QMessageBox,
+    QPushButton,
     QSplitter,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -24,8 +26,15 @@ from PySide6.QtWidgets import (
 from .admin_common import PANEL_GAP, RsAdminPage, RsFormDialog, make_button_row
 from .admin_sync import RsSyncSection
 from .calculation import format_yen
-from .constants import ADMIN_MIN_RANK, MAX_AMOUNT_DIGITS, MAX_ITEM_COLUMNS, MAX_RANK
-from .models import CopyFormat, InputType, Item, ItemDraft, ItemTab, User, UserDraft
+from .constants import (
+    ADMIN_MIN_RANK,
+    DEFAULT_MAX_QUANTITY,
+    MAX_AMOUNT_DIGITS,
+    MAX_ITEM_COLUMNS,
+    MAX_QUANTITY,
+    MAX_RANK,
+)
+from .models import AmountDisplay, CopyFormat, InputType, Item, ItemDraft, ItemPrice, ItemTab, User, UserDraft
 from .repository import RsRepository
 from .settings import RsSettingsRepository
 from .sync_service import RsSyncService
@@ -40,6 +49,10 @@ _INPUT_TYPE_LABELS = {
 _COPY_FORMAT_LABELS = {
     CopyFormat.AMOUNT: "数字だけ（例: 1100）",
     CopyFormat.DETAIL: "内訳付き（品目ごとの金額と合計）",
+}
+_AMOUNT_DISPLAY_LABELS = {
+    AmountDisplay.FULL: "全桁を表示（例: 123,456,789円）",
+    AmountDisplay.COMPACT: "万円・億円へ自動変換（例: 1.23億円）",
 }
 
 
@@ -67,6 +80,208 @@ class _RsNamedDialog(RsFormDialog):
         self._save_button.setEnabled(bool(self._name()))
 
 
+class _RsPriceEditor(QWidget):
+    """単一価格と、名称付きの複数価格を切り替えて編集する欄。"""
+
+    changed = Signal()
+
+    def __init__(self, prices: Sequence[ItemPrice], parent: QWidget | None = None) -> None:
+        """初期化。価格数に合った編集画面を初めに表示する。"""
+        super().__init__(parent)
+        initial_prices = tuple(prices) or (ItemPrice("", 0),)
+
+        self._mode_combo = QComboBox()
+        self._mode_combo.addItem("単一価格", False)
+        self._mode_combo.addItem("複数価格（Lv.など）", True)
+
+        self._single_price_edit = RsNumberEdit(MAX_AMOUNT_DIGITS)
+        self._single_price_edit.set_value(initial_prices[0].price)
+        self._single_price_edit.textChanged.connect(self._on_changed)
+        single_page = QWidget()
+        single_layout = QHBoxLayout(single_page)
+        single_layout.setContentsMargins(0, 0, 0, 0)
+        single_layout.setSpacing(8)
+        single_layout.addWidget(QLabel("価格"))
+        single_layout.addWidget(self._single_price_edit, 1)
+        single_layout.addWidget(QLabel("円"))
+
+        self._table = RsTable(["項目名", "価格（円）", ""], is_sortable=False)
+        self._add_button = QPushButton("＋ 価格を追加")
+        self._add_button.clicked.connect(self._add_price)
+        note = QLabel("例: Lv.1、Lv.2。項目名は重複しないように入力してください。")
+        note.setProperty("dim", True)
+        self._error_label = QLabel()
+        self._error_label.setObjectName("rsPriceError")
+
+        multiple_page = QWidget()
+        multiple_layout = QVBoxLayout(multiple_page)
+        multiple_layout.setContentsMargins(0, 0, 0, 0)
+        multiple_layout.setSpacing(6)
+        multiple_layout.addWidget(self._table)
+        multiple_layout.addWidget(self._add_button, 0, Qt.AlignmentFlag.AlignLeft)
+        multiple_layout.addWidget(note)
+        multiple_layout.addWidget(self._error_label)
+
+        self._pages = QStackedWidget()
+        self._pages.addWidget(single_page)
+        self._pages.addWidget(multiple_page)
+
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(8)
+        mode_row.addWidget(QLabel("種類"))
+        mode_row.addWidget(self._mode_combo, 1)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        layout.addLayout(mode_row)
+        layout.addWidget(self._pages)
+
+        if len(initial_prices) > 1:
+            for price in initial_prices:
+                self._append_row(price)
+        self._mode_combo.setCurrentIndex(1 if len(initial_prices) > 1 else 0)
+        self._pages.setCurrentIndex(self._mode_combo.currentIndex())
+        self._mode_combo.currentIndexChanged.connect(self._on_mode_changed)
+        self._refresh_state()
+
+    def prices(self) -> tuple[ItemPrice, ...] | None:
+        """選択中の形式の価格を返す。複数価格の項目名に問題があれば`None`。"""
+        if not self._is_multiple():
+            return (ItemPrice("", self._single_price_edit.value()),)
+
+        prices: list[ItemPrice] = []
+        for row in range(self._table.rowCount()):
+            name_edit = self._table.cellWidget(row, 0)
+            price_edit = self._table.cellWidget(row, 1)
+            assert isinstance(name_edit, QLineEdit)
+            assert isinstance(price_edit, RsNumberEdit)
+            prices.append(ItemPrice(name_edit.text().strip(), price_edit.value()))
+        names = [price.name for price in prices]
+        if len(prices) < 2 or not all(names) or len(set(names)) != len(names):
+            return None
+        return tuple(prices)
+
+    def _append_row(self, price: ItemPrice) -> None:
+        """価格を末尾の行へ追加する。"""
+        row = self._table.rowCount()
+        self._table.insertRow(row)
+
+        name_edit = QLineEdit(price.name)
+        name_edit.setPlaceholderText("例: Lv.1")
+        name_edit.textChanged.connect(self._on_changed)
+        price_edit = RsNumberEdit(MAX_AMOUNT_DIGITS)
+        price_edit.set_value(price.price)
+        price_edit.textChanged.connect(self._on_changed)
+        delete_button = QPushButton("削除")
+        delete_button.setProperty("danger", True)
+        delete_button.clicked.connect(lambda _checked=False, button=delete_button: self._delete_row(button))
+
+        self._table.setCellWidget(row, 0, name_edit)
+        self._table.setCellWidget(row, 1, price_edit)
+        self._table.setCellWidget(row, 2, delete_button)
+        self._table.setRowHeight(row, 36)
+
+    def _add_price(self) -> None:
+        """価格を1行追加し、項目名へフォーカスする。"""
+        existing_names = {
+            widget.text().strip()
+            for row in range(self._table.rowCount())
+            if isinstance((widget := self._table.cellWidget(row, 0)), QLineEdit)
+        }
+        number = 1
+        while f"Lv.{number}" in existing_names:
+            number += 1
+        self._append_row(ItemPrice(f"Lv.{number}", 0))
+        self._refresh_state()
+        self._table.scrollToBottom()
+        name_edit = self._table.cellWidget(self._table.rowCount() - 1, 0)
+        if isinstance(name_edit, QLineEdit):
+            name_edit.setFocus()
+            name_edit.selectAll()
+        self.changed.emit()
+
+    def _delete_row(self, button: QPushButton) -> None:
+        """押された行を削除する。残り1行になれば単一価格へ切り替える。"""
+        for row in range(self._table.rowCount()):
+            if self._table.cellWidget(row, 2) is button:
+                self._table.removeRow(row)
+                break
+        if self._table.rowCount() == 1:
+            self._mode_combo.setCurrentIndex(0)
+            return
+        self._refresh_state()
+        self.changed.emit()
+
+    def _on_changed(self) -> None:
+        """入力の検証結果を更新して通知する。"""
+        self._refresh_state()
+        self.changed.emit()
+
+    def _on_mode_changed(self) -> None:
+        """価格形式を切り替え、先頭価格を切り替え先へ引き継ぐ。"""
+        if self._is_multiple():
+            self._ensure_multiple_rows()
+            first_price = self._table.cellWidget(0, 1)
+            if isinstance(first_price, RsNumberEdit):
+                first_price.blockSignals(True)
+                first_price.set_value(self._single_price_edit.value())
+                first_price.blockSignals(False)
+        elif self._table.rowCount():
+            first_price = self._table.cellWidget(0, 1)
+            if isinstance(first_price, RsNumberEdit):
+                self._single_price_edit.blockSignals(True)
+                self._single_price_edit.set_value(first_price.value())
+                self._single_price_edit.blockSignals(False)
+        self._pages.setCurrentIndex(self._mode_combo.currentIndex())
+        self._refresh_state()
+        self.changed.emit()
+
+    def _is_multiple(self) -> bool:
+        """複数価格が選ばれているか返す。"""
+        return bool(self._mode_combo.currentData())
+
+    def _ensure_multiple_rows(self) -> None:
+        """複数価格の初期行を、単一価格を引き継いで用意する。"""
+        if self._table.rowCount() >= 2:
+            return
+        self._table.setRowCount(0)
+        self._append_row(ItemPrice("Lv.1", self._single_price_edit.value()))
+        self._append_row(ItemPrice("Lv.2", 0))
+
+    def _refresh_state(self) -> None:
+        """削除ボタンと、入力エラーの表示を更新する。"""
+        header_height = max(28, self._table.horizontalHeader().sizeHint().height())
+        visible_rows = min(4, self._table.rowCount())
+        self._table.setFixedHeight(header_height + visible_rows * 36 + 6)
+        for row in range(self._table.rowCount()):
+            button = self._table.cellWidget(row, 2)
+            if isinstance(button, QPushButton):
+                button.setEnabled(True)
+
+        prices = self.prices()
+        if not self._is_multiple() or prices is not None:
+            message = ""
+        else:
+            message = "複数価格では、重複しない項目名をすべて入力してください。"
+        self._error_label.setText(message)
+        self._error_label.setVisible(bool(message))
+        self._refresh_page_size()
+
+    def _refresh_page_size(self) -> None:
+        """非表示ページの大きさで余白ができないよう、現在のページに高さを合わせる。"""
+        page = self._pages.currentWidget()
+        if page is None:
+            return
+        height = page.sizeHint().height()
+        if self._pages.height() == height:
+            return
+        self._pages.setFixedHeight(height)
+        window = self.window()
+        if window is not self and window.isVisible():
+            QTimer.singleShot(0, window.adjustSize)
+
+
 class RsItemDialog(_RsNamedDialog):
     """品目を追加・編集するダイアログ。"""
 
@@ -79,14 +294,20 @@ class RsItemDialog(_RsNamedDialog):
             item: 編集する品目。追加の場合は`None`。
         """
         super().__init__("品目を追加" if item is None else "品目を編集", "品目名", item.name if item else "", parent)
-        self._price_edit = RsNumberEdit(MAX_AMOUNT_DIGITS)
-        self._price_edit.set_value(item.price if item else 0)
+        self.setMinimumWidth(540)
+        self._price_editor = _RsPriceEditor(item.prices if item else (ItemPrice("", 0),))
+        self._price_editor.changed.connect(self._update_item_save_button)
+
+        self._max_quantity_edit = RsNumberEdit(len(str(MAX_QUANTITY)))
+        self._max_quantity_edit.set_value(item.max_quantity if item else DEFAULT_MAX_QUANTITY)
+        self._max_quantity_edit.textChanged.connect(self._update_item_save_button)
 
         self._input_type_combo = QComboBox()
         for input_type, label in _INPUT_TYPE_LABELS.items():
             self._input_type_combo.addItem(label, input_type.value)
         if item is not None:
             self._input_type_combo.setCurrentIndex(self._input_type_combo.findData(item.input_type.value))
+        self._input_type_combo.currentIndexChanged.connect(self._update_quantity_state)
 
         self._tab_combo = QComboBox()
         for tab in tabs:
@@ -95,10 +316,24 @@ class RsItemDialog(_RsNamedDialog):
 
         self._active_check.setChecked(item.is_active if item else True)
 
-        self._form.addRow("単価（円）", self._price_edit)
+        self._max_quantity_label = QLabel("最大個数")
+        self._fixed_quantity_label = QLabel("チェックボックスは1個固定")
+        self._fixed_quantity_label.setProperty("dim", True)
+        quantity_widget = QWidget()
+        quantity_layout = QHBoxLayout(quantity_widget)
+        quantity_layout.setContentsMargins(0, 0, 0, 0)
+        quantity_layout.setSpacing(8)
+        quantity_layout.addWidget(self._max_quantity_edit)
+        quantity_layout.addWidget(self._fixed_quantity_label)
+        quantity_layout.addStretch(1)
+
+        self._form.addRow("価格設定", self._price_editor)
         self._form.addRow("入力形式", self._input_type_combo)
+        self._form.addRow(self._max_quantity_label, quantity_widget)
         self._form.addRow("品目タブ", self._tab_combo)
         self._form.addRow("", self._active_check)
+        self._name_edit.textChanged.connect(self._update_item_save_button)
+        self._update_quantity_state()
 
     # ====================
     # Public
@@ -108,9 +343,32 @@ class RsItemDialog(_RsNamedDialog):
         return ItemDraft(
             tab_id=self._tab_combo.currentData(),
             name=self._name(),
-            price=self._price_edit.value(),
+            prices=self._price_editor.prices() or (ItemPrice("", 0),),
             input_type=InputType(self._input_type_combo.currentData()),
+            max_quantity=(
+                1
+                if InputType(self._input_type_combo.currentData()) is InputType.CHECKBOX
+                else self._max_quantity_edit.value()
+            ),
             is_active=self._active_check.isChecked(),
+        )
+
+    def _update_quantity_state(self) -> None:
+        """チェックボックスでは数量が1固定のため、最大個数欄を無効にする。"""
+        is_quantity = InputType(self._input_type_combo.currentData()) is InputType.QUANTITY
+        self._max_quantity_edit.setEnabled(is_quantity)
+        self._max_quantity_label.setEnabled(is_quantity)
+        self._fixed_quantity_label.setVisible(not is_quantity)
+        self._update_item_save_button()
+
+    def _update_item_save_button(self) -> None:
+        """品目名・価格・最大個数が有効な間だけ保存できるようにする。"""
+        is_quantity = InputType(self._input_type_combo.currentData()) is InputType.QUANTITY
+        max_quantity = self._max_quantity_edit.value()
+        self._save_button.setEnabled(
+            bool(self._name())
+            and self._price_editor.prices() is not None
+            and (not is_quantity or 1 <= max_quantity <= MAX_QUANTITY)
         )
 
 
@@ -182,7 +440,8 @@ class RsItemPage(RsAdminPage):
         self._tab_list.blockSignals(True)
         self._tab_list.clear()
         for tab in self._tabs:
-            row = QListWidgetItem(tab.name)
+            permission = f"（Rank{tab.min_rank}以上）" if tab.min_rank else ""
+            row = QListWidgetItem(f"{tab.name}{permission}")
             row.setData(Qt.ItemDataRole.UserRole, tab.tab_id)
             self._tab_list.addItem(row)
         if self._tabs:
@@ -212,10 +471,20 @@ class RsItemPage(RsAdminPage):
         # 別の品目タブを選んで表示が変わっただけでは保存しないよう、利用者が選んだときだけ発火するシグナルを使う
         self._columns_combo.activated.connect(self._save_tab_columns)
 
+        self._tab_rank_combo = QComboBox()
+        for rank in range(MAX_RANK + 1):
+            self._tab_rank_combo.addItem("全員" if rank == 0 else f"Rank{rank}以上", rank)
+        self._tab_rank_combo.activated.connect(self._save_tab_rank)
+
         columns_row = QHBoxLayout()
         columns_row.setSpacing(8)
         columns_row.addWidget(QLabel("品目の列数"))
         columns_row.addWidget(self._columns_combo, 1)
+
+        rank_row = QHBoxLayout()
+        rank_row.setSpacing(8)
+        rank_row.addWidget(QLabel("表示権限"))
+        rank_row.addWidget(self._tab_rank_combo, 1)
 
         panel = QWidget()
         layout = QVBoxLayout(panel)
@@ -223,6 +492,7 @@ class RsItemPage(RsAdminPage):
         layout.addLayout(make_button_row([("＋ 追加", self._add_tab), ("名称変更", self._rename_tab)]))
         layout.addWidget(self._tab_list, 1)
         layout.addLayout(columns_row)
+        layout.addLayout(rank_row)
         layout.addLayout(
             make_button_row(
                 [("↑", lambda: self._move_tab(-1)), ("↓", lambda: self._move_tab(1))], on_delete=self._delete_tab
@@ -233,7 +503,7 @@ class RsItemPage(RsAdminPage):
     def _make_item_panel(self) -> QWidget:
         """選択したタブの品目の表と、その操作ボタンを作る。"""
         # ↑↓で決める並び順がユーザー画面の並びになるため、見た目だけの並べ替えはできないようにする
-        self._item_table = RsTable(["品目名", "単価", "入力形式", "状態"], is_sortable=False)
+        self._item_table = RsTable(["品目名", "価格", "入力形式", "最大個数", "状態"], is_sortable=False)
         self._item_table.cellDoubleClicked.connect(self._edit_item)
 
         panel = QWidget()
@@ -268,14 +538,17 @@ class RsItemPage(RsAdminPage):
         tab = self._current_tab()
         self._columns_combo.setEnabled(tab is not None)
         self._columns_combo.setCurrentIndex(self._columns_combo.findData(tab.item_columns if tab else None))
+        self._tab_rank_combo.setEnabled(tab is not None)
+        self._tab_rank_combo.setCurrentIndex(self._tab_rank_combo.findData(tab.min_rank if tab else 0))
         self._item_table.set_rows(
             [
                 (
                     item.item_id,
                     [
                         item.name,
-                        format_yen(item.price),
+                        _format_price_summary(item.prices),
                         _INPUT_TYPE_LABELS[item.input_type],
+                        str(item.max_quantity),
                         _active_label(item.is_active),
                     ],
                     item.is_active,
@@ -312,6 +585,15 @@ class RsItemPage(RsAdminPage):
             return
         if not self._apply(lambda: self._repository.set_tab_columns(tab.tab_id, columns)):
             # 保存できなかった列数を表示したままにしない
+            self._show_tab()
+
+    def _save_tab_rank(self) -> None:
+        """選んだ最低Rankを、選択中の品目タブに保存する。"""
+        tab = self._current_tab()
+        min_rank = self._tab_rank_combo.currentData()
+        if tab is None or min_rank == tab.min_rank:
+            return
+        if not self._apply(lambda: self._repository.set_tab_min_rank(tab.tab_id, min_rank)):
             self._show_tab()
 
     def _move_tab(self, offset: int) -> None:
@@ -476,6 +758,8 @@ class RsUserPage(RsAdminPage):
 class RsSettingsPage(QWidget):
     """プラグインの設定と、複数のPCでの共有を変更する画面。変更はその場で保存する。"""
 
+    settings_changed = Signal()
+
     def __init__(
         self, settings_repository: RsSettingsRepository, sync_service: RsSyncService, parent: QWidget | None = None
     ) -> None:
@@ -489,9 +773,18 @@ class RsSettingsPage(QWidget):
         self._format_combo.setCurrentIndex(self._format_combo.findData(settings_repository.settings.copy_format.value))
         self._format_combo.currentIndexChanged.connect(self._save_copy_format)
 
+        self._amount_display_combo = QComboBox()
+        for amount_display, label in _AMOUNT_DISPLAY_LABELS.items():
+            self._amount_display_combo.addItem(label, amount_display.value)
+        self._amount_display_combo.setCurrentIndex(
+            self._amount_display_combo.findData(settings_repository.settings.amount_display.value)
+        )
+        self._amount_display_combo.currentIndexChanged.connect(self._save_amount_display)
+
         form = QFormLayout()
         form.setSpacing(10)
         form.addRow("合計額のコピーの形式", self._format_combo)
+        form.addRow("金額の表示", self._amount_display_combo)
 
         layout = QVBoxLayout(self)
         layout.setSpacing(16)
@@ -514,6 +807,24 @@ class RsSettingsPage(QWidget):
         except OSError as e:
             logger.exception("設定を保存できませんでした")
             QMessageBox.warning(self, "保存できません", f"設定を保存できませんでした。\n{e}")
+
+    def _save_amount_display(self) -> None:
+        """金額表示を保存し、ユーザー画面へ即時反映する。"""
+        try:
+            self._settings_repository.save_amount_display(AmountDisplay(self._amount_display_combo.currentData()))
+            self.settings_changed.emit()
+        except OSError as e:
+            logger.exception("設定を保存できませんでした")
+            QMessageBox.warning(self, "保存できません", f"設定を保存できませんでした。\n{e}")
+
+
+def _format_price_summary(prices: Sequence[ItemPrice]) -> str:
+    """価格選択肢を品目一覧向けの短い文字列にする。"""
+    if len(prices) == 1:
+        return format_yen(prices[0].price)
+    return " / ".join(
+        f"{price.name}: {format_yen(price.price)}" if price.name else format_yen(price.price) for price in prices
+    )
 
 
 def _moved(ids: Sequence[str], index: int, offset: int) -> list[str] | None:
