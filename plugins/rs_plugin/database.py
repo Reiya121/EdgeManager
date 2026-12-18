@@ -10,7 +10,7 @@ import sqlite3
 
 logger = logging.getLogger(__name__)
 
-_SCHEMA_VERSION = 6
+_SCHEMA_VERSION = 8
 """テーブル構成の版。データベースの`user_version`に記録する。"""
 
 _BUSY_TIMEOUT_SEC = 10.0
@@ -41,6 +41,9 @@ CREATE TABLE users (
     name       TEXT    NOT NULL,
     is_active  INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
     rank       INTEGER NOT NULL DEFAULT 0 CHECK (rank BETWEEN 0 AND 4),
+    auth_state TEXT    NOT NULL DEFAULT 'approved' CHECK (auth_state IN ('pending', 'approved')),
+    google_subject TEXT,
+    google_email TEXT,
     sort_order INTEGER NOT NULL DEFAULT 0,
     is_deleted INTEGER NOT NULL DEFAULT 0 CHECK (is_deleted IN (0, 1))
 );
@@ -206,6 +209,19 @@ DROP TABLE temp.sale_ids;
 ALTER TABLE tabs ADD COLUMN min_rank INTEGER NOT NULL DEFAULT 0 CHECK (min_rank BETWEEN 0 AND 4);
 ALTER TABLE items ADD COLUMN price_options TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE items ADD COLUMN max_quantity INTEGER NOT NULL DEFAULT 999 CHECK (max_quantity BETWEEN 1 AND 999999);
+""",
+    # ユーザーを自由選択せず、PINログインと管理者承認を必須にした
+    6: """
+ALTER TABLE users ADD COLUMN auth_state TEXT NOT NULL DEFAULT 'approved'
+    CHECK (auth_state IN ('pending', 'approved'));
+ALTER TABLE users ADD COLUMN pin_salt TEXT;
+ALTER TABLE users ADD COLUMN pin_hash TEXT;
+""",
+    # PINを廃止し、管理者が承認したGoogleアカウントで本人確認する
+    7: """
+ALTER TABLE users ADD COLUMN google_subject TEXT;
+ALTER TABLE users ADD COLUMN google_email TEXT;
+UPDATE users SET pin_salt = NULL, pin_hash = NULL;
 """,
 }
 """古い版のデータベースを、1つ次の版にするSQL。キーは変更前の版。"""

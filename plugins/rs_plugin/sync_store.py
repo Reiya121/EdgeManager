@@ -241,6 +241,8 @@ class RsFolderStore(RsSyncStore):
             raise RsSyncStoreError(
                 f"共有先は、このプラグインより新しい形式です（版: {version}）。プラグインを更新してください。"
             )
+        if isinstance(version, int) and version < SYNC_FORMAT_VERSION:
+            write_json_object(self._info_path(), {_FORMAT_VERSION_KEY: SYNC_FORMAT_VERSION, "note": _INFO_NOTE})
 
 
 class RsGoogleSheetsStore(RsSyncStore):
@@ -347,6 +349,11 @@ class RsGoogleSheetsStore(RsSyncStore):
     def account_email(self) -> str:
         """接続した Google アカウントのメールアドレス。"""
         return self._account_email
+
+    @property
+    def oauth_credentials(self) -> GoogleClientCredentials:
+        """利用者のGoogleログインにも使うOAuthクライアント情報を返す。"""
+        return self._credentials
 
     @property
     def identity(self) -> str:
@@ -473,9 +480,8 @@ class RsGoogleSheetsStore(RsSyncStore):
                 f"共有先は、このプラグインより新しい形式です（版: {version}）。プラグインを更新してください。"
             )
         if version < SYNC_FORMAT_VERSION:
-            raise GoogleApiError(
-                f"共有先は古い形式です（版: {version}）。対応する移行機能が無いため、新しいシートを作成してください。"
-            )
+            # 既存の変更行は後方互換で読める。情報シートだけを更新し、旧版PCが以後接続しないようにする。
+            self._write_info()
 
     def _write_info(self) -> None:
         """形式の版と注意書きを「情報」シートへ書く。"""

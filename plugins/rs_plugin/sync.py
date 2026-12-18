@@ -126,7 +126,16 @@ _TABLES: dict[str, _TableSpec] = {
     "users": _TableSpec(
         "user_id",
         SyncKind.MASTER,
-        {"name": _TEXT, "is_active": _INT, "rank": _INT, "sort_order": _INT, "is_deleted": _INT},
+        {
+            "name": _TEXT,
+            "is_active": _INT,
+            "rank": _INT,
+            "auth_state": _TEXT,
+            "google_subject": _NULLABLE_TEXT,
+            "google_email": _NULLABLE_TEXT,
+            "sort_order": _INT,
+            "is_deleted": _INT,
+        },
     ),
     "tabs": _TableSpec(
         "tab_id",
@@ -430,7 +439,14 @@ def _write_record(connection: sqlite3.Connection, row: SyncRow) -> None:
     if not isinstance(data, dict):
         raise _InvalidRowError("内容が項目の一覧になっていません")
     # 版1.1以前のPCが送った行には新しい列が無い。既定値を補い、既存の共有先をそのまま移行できるようにする。
-    if row.table_name == "tabs":
+    if row.table_name == "users":
+        current = connection.execute(
+            "SELECT auth_state, google_subject, google_email FROM users WHERE user_id = ?", (row.record_id,)
+        ).fetchone()
+        data.setdefault("auth_state", current["auth_state"] if current is not None else "approved")
+        data.setdefault("google_subject", current["google_subject"] if current is not None else None)
+        data.setdefault("google_email", current["google_email"] if current is not None else None)
+    elif row.table_name == "tabs":
         current = connection.execute("SELECT min_rank FROM tabs WHERE tab_id = ?", (row.record_id,)).fetchone()
         data.setdefault("min_rank", current["min_rank"] if current is not None else 0)
     elif row.table_name == "items":

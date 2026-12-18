@@ -28,14 +28,12 @@ from PySide6.QtGui import (
     QPainter,
     QPaintEvent,
     QRegularExpressionValidator,
-    QWheelEvent,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QAbstractSpinBox,
     QCheckBox,
     QComboBox,
-    QCompleter,
     QDateTimeEdit,
     QDialog,
     QFrame,
@@ -149,6 +147,24 @@ RsFormDialog QLabel:disabled {{ color: {TEXT_DISABLED}; }}
 QLabel#rsPriceError {{
     color: {DANGER_TEXT};
     font-size: 11px;
+}}
+QWidget#rsAuthCard {{
+    background-color: {SURFACE};
+    border: 2px solid {BORDER};
+}}
+QWidget#rsAuthCard QLabel {{ background-color: transparent; }}
+QLabel#rsAuthHeading {{
+    color: {TEXT};
+    font-size: 18px;
+    font-weight: 700;
+}}
+QLabel#rsAuthStatus {{
+    color: {DANGER_TEXT};
+    font-size: 11px;
+}}
+QLabel#rsLoggedInUser {{
+    background-color: transparent;
+    font-weight: 700;
 }}
 /* 本体のテーマは無効な強調ボタンの色を指定しておらず、押せるように見えるため指定する。 */
 RsFormDialog QPushButton[primary="true"]:disabled, RsClockOutDialog QPushButton[primary="true"]:disabled {{
@@ -271,49 +287,6 @@ class RsDateTimeEdit(QDateTimeEdit):
     def set_value(self, moment: datetime) -> None:
         """日時を設定する（分単位。秒以下は捨てる）。"""
         self.setDateTime(_to_qdatetime(moment))
-
-
-class RsUserCombo(QComboBox):
-    """マウスホイールで選択が変わらないユーザー選択欄。
-
-    カーソルを乗せたままホイールを回しただけで、気付かないうちに別のユーザーの記録に
-    なってしまわないようにする（一覧を開いている間のスクロールには影響しない）。
-    """
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        """検索入力と、人数が多くても見渡しやすい一覧を設定する。"""
-        super().__init__(parent)
-        self.setEditable(True)
-        self.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        self.setMaxVisibleItems(20)
-        completer = self.completer()
-        completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
-        completer.setFilterMode(Qt.MatchFlag.MatchContains)
-        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
-        if self.lineEdit() is not None:
-            self.lineEdit().setPlaceholderText("名前を入力して検索")
-
-    # ====================
-    # Override
-    # ====================
-    def wheelEvent(self, event: QWheelEvent) -> None:
-        """選択を変えずに、親へ任せる。"""
-        event.ignore()
-
-    def showPopup(self) -> None:
-        """長い名前が切れにくい幅で、候補一覧を開く。"""
-        width = max(
-            self.width(),
-            min(
-                420,
-                max(
-                    (self.fontMetrics().horizontalAdvance(self.itemText(i)) + 40 for i in range(self.count())),
-                    default=0,
-                ),
-            ),
-        )
-        self.view().setMinimumWidth(width)
-        super().showPopup()
 
 
 class _RsNumericEdit(QLineEdit):

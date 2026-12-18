@@ -1,4 +1,4 @@
-"""管理者メニューの「品目・タブ」「ユーザー」「設定」の画面。共有の欄は`admin_sync`にある"""
+"""管理者メニューの「品目・タブ」「ユーザー」「設定」の画面。"""
 
 from __future__ import annotations
 
@@ -24,7 +24,6 @@ from PySide6.QtWidgets import (
 )
 
 from .admin_common import PANEL_GAP, RsAdminPage, RsFormDialog, make_button_row
-from .admin_sync import RsSyncSection
 from .calculation import format_yen
 from .constants import (
     ADMIN_MIN_RANK,
@@ -34,10 +33,9 @@ from .constants import (
     MAX_QUANTITY,
     MAX_RANK,
 )
-from .models import AmountDisplay, CopyFormat, InputType, Item, ItemDraft, ItemPrice, ItemTab, User, UserDraft
+from .models import AuthState, AmountDisplay, CopyFormat, InputType, Item, ItemDraft, ItemPrice, ItemTab, User, UserDraft
 from .repository import RsRepository
 from .settings import RsSettingsRepository
-from .sync_service import RsSyncService
 from .widgets import RsCheckBox, RsList, RsNumberEdit, RsTable
 
 logger = logging.getLogger(__name__)
@@ -663,12 +661,20 @@ class RsUserPage(RsAdminPage):
         super().__init__(parent)
         self._repository = repository
         self._users: list[User] = []
-        self._table = RsTable(["名前", "Rank", "状態"])
+        self._table = RsTable(["名前", "Rank", "認証", "状態"])
         self._table.cellDoubleClicked.connect(self._edit_user)
 
         layout = QVBoxLayout(self)
         layout.addLayout(
-            make_button_row([("＋ 追加", self._add_user), ("編集", self._edit_user)], on_delete=self._delete_user)
+            make_button_row(
+                [
+                    ("＋ 追加", self._add_user),
+                    ("編集", self._edit_user),
+                    ("申請を承認", self._approve_user),
+                    ("Google再登録", self._reset_google),
+                ],
+                on_delete=self._delete_user,
+            )
         )
         layout.addWidget(self._table, 1)
         self.reload()
@@ -681,7 +687,11 @@ class RsUserPage(RsAdminPage):
         self._users = self._repository.list_users()
         self._table.set_rows(
             [
-                (user.user_id, [user.name, str(user.rank), _active_label(user.is_active)], user.is_active)
+                (
+                    user.user_id,
+                    [user.name, str(user.rank), _auth_label(user), _active_label(user.is_active)],
+                    user.is_active,
+                )
                 for user in self._users
             ]
         )
@@ -726,6 +736,33 @@ class RsUserPage(RsAdminPage):
         dialog.deleteLater()
         return dialog.draft() if accepted else None
 
+    def _approve_user(self) -> None:
+        """選択中の利用申請を承認する。"""
+        user = self._current_user()
+        if user is None:
+            return
+        if user.auth_state is not AuthState.PENDING or not user.google_subject:
+            QMessageBox.information(self, "利用申請の承認", "選択したユーザーは承認待ちではありません。")
+            return
+        if QMessageBox.question(self, "利用申請の承認", f"「{user.name}」の利用申請を承認しますか？") == QMessageBox.StandardButton.Yes:
+            self._apply(lambda: self._repository.approve_user(user.user_id))
+
+    def _reset_google(self) -> None:
+        """選択中のGoogleアカウントを解除し、本人が再申請できる状態にする。"""
+        user = self._current_user()
+        if user is None or not user.google_subject:
+            QMessageBox.information(self, "Google再登録", "Googleアカウントが登録されていません。")
+            return
+        if self._is_last_manager(user):
+            self._warn_last_manager()
+            return
+        message = (
+            f"「{user.name}」とGoogleアカウントの紐づけを解除しますか？\n"
+            "本人が同じユーザー名で利用申請し直す必要があります。"
+        )
+        if QMessageBox.question(self, "Google再登録", message) == QMessageBox.StandardButton.Yes:
+            self._apply(lambda: self._repository.reset_google_account(user.user_id))
+
     def _delete_user(self) -> None:
         """選択中のユーザーを、確認のうえ削除する。"""
         user = self._current_user()
@@ -756,12 +793,12 @@ class RsUserPage(RsAdminPage):
 
 
 class RsSettingsPage(QWidget):
-    """プラグインの設定と、複数のPCでの共有を変更する画面。変更はその場で保存する。"""
+    """プラグインの表示・コピー設定を変更する画面。変更はその場で保存する。"""
 
     settings_changed = Signal()
 
     def __init__(
-        self, settings_repository: RsSettingsRepository, sync_service: RsSyncService, parent: QWidget | None = None
+        self, settings_repository: RsSettingsRepository, parent: QWidget | None = None
     ) -> None:
         """初期化。"""
         super().__init__(parent)
@@ -789,13 +826,7 @@ class RsSettingsPage(QWidget):
         layout = QVBoxLayout(self)
         layout.setSpacing(16)
         layout.addLayout(form)
-        self._sync_section = RsSyncSection(sync_service)
-        layout.addWidget(self._sync_section)
         layout.addStretch(1)
-
-    def connect_google(self) -> None:
-        """共有欄で Google ログインを始める。"""
-        self._sync_section.connect_google()
 
     # ====================
     # Private
@@ -840,6 +871,13 @@ def _moved(ids: Sequence[str], index: int, offset: int) -> list[str] | None:
 def _active_label(is_active: bool) -> str:
     """有効・無効の表示用の文字を返す。"""
     return "有効" if is_active else "無効"
+
+
+def _auth_label(user: User) -> str:
+    """ユーザー一覧へ表示する認証状態を返す。"""
+    if user.auth_state is AuthState.PENDING:
+        return f"承認待ち: {user.google_email}"
+    return f"承認済み: {user.google_email}" if user.google_subject else "Google未登録"
 
 
 def _duplicated_message(draft: UserDraft) -> str:

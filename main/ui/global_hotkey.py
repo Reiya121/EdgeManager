@@ -62,17 +62,23 @@ def _to_windows_hotkey(sequence: QKeySequence) -> tuple[int, int] | None:
         return None
 
     key = int(combination.key())
-    if 0x20 <= key <= 0x7E:
+    if modifiers & Qt.KeyboardModifier.KeypadModifier and int(Qt.Key.Key_0) <= key <= int(Qt.Key.Key_9):
+        virtual_key = 0x60 + key - int(Qt.Key.Key_0)  # VK_NUMPAD0〜VK_NUMPAD9
+    elif int(Qt.Key.Key_0) <= key <= int(Qt.Key.Key_9) or int(Qt.Key.Key_A) <= key <= int(Qt.Key.Key_Z):
         virtual_key = key
     elif int(Qt.Key.Key_F1) <= key <= int(Qt.Key.Key_F24):
         virtual_key = 0x70 + key - int(Qt.Key.Key_F1)
     else:
         virtual_key = {
+            int(Qt.Key.Key_Space): 0x20,
             int(Qt.Key.Key_Backspace): 0x08,
             int(Qt.Key.Key_Tab): 0x09,
+            int(Qt.Key.Key_Backtab): 0x09,
+            int(Qt.Key.Key_Clear): 0x0C,
             int(Qt.Key.Key_Return): 0x0D,
             int(Qt.Key.Key_Enter): 0x0D,
             int(Qt.Key.Key_Pause): 0x13,
+            int(Qt.Key.Key_CapsLock): 0x14,
             int(Qt.Key.Key_Escape): 0x1B,
             int(Qt.Key.Key_PageUp): 0x21,
             int(Qt.Key.Key_PageDown): 0x22,
@@ -82,8 +88,32 @@ def _to_windows_hotkey(sequence: QKeySequence) -> tuple[int, int] | None:
             int(Qt.Key.Key_Up): 0x26,
             int(Qt.Key.Key_Right): 0x27,
             int(Qt.Key.Key_Down): 0x28,
+            int(Qt.Key.Key_Print): 0x2C,
             int(Qt.Key.Key_Insert): 0x2D,
             int(Qt.Key.Key_Delete): 0x2E,
+            int(Qt.Key.Key_Help): 0x2F,
+            int(Qt.Key.Key_Asterisk): 0x6A,
+            int(Qt.Key.Key_Plus): 0x6B if modifiers & Qt.KeyboardModifier.KeypadModifier else 0xBB,
+            int(Qt.Key.Key_Comma): 0xBC,
+            int(Qt.Key.Key_Minus): 0x6D if modifiers & Qt.KeyboardModifier.KeypadModifier else 0xBD,
+            int(Qt.Key.Key_Period): 0x6E if modifiers & Qt.KeyboardModifier.KeypadModifier else 0xBE,
+            int(Qt.Key.Key_Slash): 0x6F if modifiers & Qt.KeyboardModifier.KeypadModifier else 0xBF,
+            int(Qt.Key.Key_Semicolon): 0xBA,
+            int(Qt.Key.Key_Equal): 0xBB,
+            int(Qt.Key.Key_QuoteLeft): 0xC0,
+            int(Qt.Key.Key_BracketLeft): 0xDB,
+            int(Qt.Key.Key_Backslash): 0xDC,
+            int(Qt.Key.Key_BracketRight): 0xDD,
+            int(Qt.Key.Key_Apostrophe): 0xDE,
+            int(Qt.Key.Key_NumLock): 0x90,
+            int(Qt.Key.Key_ScrollLock): 0x91,
+            int(Qt.Key.Key_MediaNext): 0xB0,
+            int(Qt.Key.Key_MediaPrevious): 0xB1,
+            int(Qt.Key.Key_MediaStop): 0xB2,
+            int(Qt.Key.Key_MediaPlay): 0xB3,
+            int(Qt.Key.Key_VolumeMute): 0xAD,
+            int(Qt.Key.Key_VolumeDown): 0xAE,
+            int(Qt.Key.Key_VolumeUp): 0xAF,
         }.get(key)
     return (windows_modifiers, virtual_key) if virtual_key is not None else None
 

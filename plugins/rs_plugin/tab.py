@@ -25,21 +25,21 @@ from PySide6.QtWidgets import (
 )
 
 from .admin_window import RsAdminWindow
+from .auth_widget import RsAuthWidget
 from .calculation import format_copy_text, format_yen, total_amount, truncate_to_minute
-from .constants import ADMIN_MIN_RANK, FORGOTTEN_CLOCK_OUT_AFTER
+from .constants import FORGOTTEN_CLOCK_OUT_AFTER
 from .flow_layout import RsFlowLayout
+from .google_api import GoogleApiError
 from .models import Item, ItemTab, OpenAttendance, SaleLine, User
 from .repository import RsRepository
 from .settings import RsSettingsRepository
 from .sync import SyncKind
 from .sync_service import RsSyncService
-from .sync_store import packaged_google_setup
 from .widgets import (
     ITEM_CELL_MIN_WIDTH,
     RsClockOutDialog,
     RsElidedLabel,
     RsItemCell,
-    RsUserCombo,
     set_style_property,
 )
 
@@ -100,31 +100,40 @@ class RsTab(QWidget):
         self._sync_service = sync_service
         self._now = now
         self._users: list[User] = []
+        self._current_user_id: str | None = None
         self._cells: list[RsItemCell] = []
         self._recorded: _RecordedSale | None = None
         self._open_attendance: OpenAttendance | None = None
         self._admin_window: RsAdminWindow | None = None
-        self._has_google_setup = packaged_google_setup() is not None
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-        layout.addWidget(self._make_top_bar())
-        self._google_join_button = QPushButton("Google アカウントで接続")
-        self._google_join_button.setProperty("primary", True)
-        self._google_join_button.clicked.connect(self._join_google)
-        layout.addWidget(self._google_join_button)
+        self._app_page = QWidget()
+        app_layout = QVBoxLayout(self._app_page)
+        app_layout.setContentsMargins(0, 0, 0, 0)
+        app_layout.setSpacing(0)
+        app_layout.addWidget(self._make_top_bar())
         # 上の帯は幅に余裕が無いため、共有先へ送れていないときの警告は、その下に1行で出す
         self._sync_label = QLabel()
         self._sync_label.setObjectName("rsSyncWarning")
         self._sync_label.setWordWrap(True)
-        layout.addWidget(self._sync_label)
-        layout.addWidget(self._make_body(), 1)
-        layout.addWidget(self._make_bottom_bar())
+        app_layout.addWidget(self._sync_label)
+        app_layout.addWidget(self._make_body(), 1)
+        app_layout.addWidget(self._make_bottom_bar())
+
+        self._auth_widget = RsAuthWidget(repository, sync_service)
+        self._auth_widget.logged_in.connect(self._on_logged_in)
+        self._root_pages = QStackedWidget()
+        self._root_pages.addWidget(self._auth_widget)
+        self._root_pages.addWidget(self._app_page)
+        self._root_pages.setCurrentWidget(self._auth_widget)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self._root_pages)
 
         sync_service.data_changed.connect(self._on_remote_changed)
         sync_service.status_changed.connect(self._refresh_sync_label)
         self.reload_master()
+        self._restore_session()
         self._refresh_sync_label()
 
     # ====================
@@ -133,9 +142,11 @@ class RsTab(QWidget):
     def reload_master(self) -> None:
         """ユーザー・品目タブ・品目を読み直して表示に反映する。残っている品目の入力値は保持する。"""
         self._reload_users()
+        self._auth_widget.refresh()
         self._reload_items()
         self._refresh_admin_button()
-        self._refresh_google_join_button()
+        if self._admin_window is not None and not self._can_open_admin_window():
+            self._admin_window.close()
         self._refresh_attendance()
         self._refresh_total()
 
@@ -143,16 +154,13 @@ class RsTab(QWidget):
     # Private
     # ====================
     def _make_top_bar(self) -> QWidget:
-        """ユーザー選択・打刻・管理者メニューのボタンを並べた上の帯を作る。"""
+        """ログイン中のユーザー名・打刻・管理者メニューを並べた上の帯を作る。"""
         bar = QWidget()
         bar.setObjectName("toolBar")
         bar.setFixedHeight(_TOP_BAR_HEIGHT)
 
-        self._user_combo = RsUserCombo()
-        self._user_combo.setPlaceholderText("ユーザーを選択")
-        self._user_combo.setMinimumWidth(110)
-        # 検索欄へ文字を入力しただけでは選択変更にせず、候補を確定したときだけ切り替える
-        self._user_combo.activated.connect(self._on_user_changed)
+        self._user_label = QLabel()
+        self._user_label.setObjectName("rsLoggedInUser")
 
         self._clock_in_button = QPushButton("出勤")
         self._clock_in_button.clicked.connect(self._clock_in)
@@ -165,7 +173,7 @@ class RsTab(QWidget):
         layout = QHBoxLayout(bar)
         layout.setContentsMargins(12, 0, 12, 0)
         layout.setSpacing(8)
-        layout.addWidget(self._user_combo)
+        layout.addWidget(self._user_label)
         layout.addWidget(self._clock_in_button)
         layout.addWidget(self._clock_out_button)
         layout.addWidget(self._attendance_label, 1)
@@ -198,7 +206,7 @@ class RsTab(QWidget):
         return body
 
     def _make_bottom_bar(self) -> QWidget:
-        """どの品目タブを開いていても使えるよう、合計額とクリアを置く下の帯を作る。"""
+        """合計額・クリア・ログアウトを置く下の帯を作る。"""
         bar = QWidget()
         bar.setObjectName("rsBottomBar")
         bar.setFixedHeight(_BOTTOM_BAR_HEIGHT)
@@ -217,24 +225,28 @@ class RsTab(QWidget):
         self._status_label.setObjectName("rsStatusLabel")
         self._status_label.setWordWrap(True)
 
+        self._logout_button = QPushButton("ログアウト")
+        self._logout_button.setObjectName("rsLogoutButton")
+        self._logout_button.setToolTip("現在の利用を終了してログイン画面へ戻る")
+        self._logout_button.clicked.connect(self._logout)
+
         layout = QHBoxLayout(bar)
         layout.setContentsMargins(12, 0, 12, 0)
         layout.setSpacing(8)
         layout.addWidget(self._total_button)
         layout.addWidget(clear_button)
         layout.addWidget(self._status_label, 1)
+        layout.addWidget(self._logout_button)
         return bar
 
     def _reload_users(self) -> None:
-        """有効なユーザーを選択欄に並べ直し、最後に選んだユーザーを選ぶ。"""
-        self._users = self._repository.list_users(active_only=True)
-        user_id = self._settings_repository.settings.last_user_id
-        index = next((i for i, user in enumerate(self._users) if user.user_id == user_id), -1)
-        self._user_combo.blockSignals(True)
-        self._user_combo.clear()
-        self._user_combo.addItems([user.name for user in self._users])
-        self._user_combo.setCurrentIndex(index)
-        self._user_combo.blockSignals(False)
+        """ユーザーを読み直し、ログイン中のアカウントが無効になっていないか確かめる。"""
+        self._users = self._repository.list_users()
+        user = self._current_user()
+        if self._current_user_id is not None and (user is None or not user.can_login):
+            self._logout()
+            return
+        self._user_label.setText(user.name if user is not None else "")
 
     def _reload_items(self) -> None:
         """有効な品目を品目タブごとに並べ直す。"""
@@ -246,9 +258,12 @@ class RsTab(QWidget):
             page.deleteLater()
 
         self._cells = []
-        items = self._repository.list_items(active_only=True)
         user = self._current_user()
-        rank = user.rank if user is not None else 0
+        if user is None:
+            self._pages.setCurrentWidget(self._guide_label)
+            return
+        items = self._repository.list_items(active_only=True)
+        rank = user.rank
         for tab in self._repository.list_tabs():
             if rank < tab.min_rank:
                 continue
@@ -285,9 +300,8 @@ class RsTab(QWidget):
         return scroll_area
 
     def _current_user(self) -> User | None:
-        """選択中のユーザーを返す。"""
-        index = self._user_combo.currentIndex()
-        return self._users[index] if 0 <= index < len(self._users) else None
+        """ログイン中のユーザーを返す。"""
+        return next((user for user in self._users if user.user_id == self._current_user_id), None)
 
     def _current_lines(self) -> list[SaleLine]:
         """数量が1以上の品目を、取引の内訳として返す。"""
@@ -385,29 +399,62 @@ class RsTab(QWidget):
             cell.set_quantity(0)
         self._refresh_total()
 
-    def _on_user_changed(self) -> None:
-        """選択したユーザーを次回の起動時のために保存し、勤怠と記録の状態の表示を切り替える。"""
-        user = self._current_user()
+    def _on_logged_in(self, user_id: str) -> None:
+        """認証済みユーザーのセッションを開始し、プラグイン本体を表示する。"""
+        user = self._repository.get_user(user_id)
+        if user is None or not user.can_login:
+            self._auth_widget.show_login()
+            return
         try:
-            self._settings_repository.save_last_user_id(user.user_id if user is not None else None)
+            self._settings_repository.save_auth_session(user.user_id, user.google_subject)
+        except (GoogleApiError, OSError, ValueError):
+            # 今回のログインは続けられる。次回の再認証が必要になることだけをログへ残す。
+            logger.warning("ログイン状態を保存できませんでした", exc_info=True)
+        self._current_user_id = user_id
+        self._recorded = None
+        self._root_pages.setCurrentWidget(self._app_page)
+        self.reload_master()
+
+    def _logout(self) -> None:
+        """現在のセッションと入力内容を破棄し、ログイン画面へ戻る。"""
+        try:
+            self._settings_repository.clear_auth_session()
         except OSError:
-            # 次回の起動時に選び直せば済むため、操作は止めずに記録だけする
-            logger.warning("選択したユーザーを保存できませんでした", exc_info=True)
-        self._refresh_admin_button()
-        if self._admin_window is not None and not self._can_open_admin_window():
-            # 開いたまま別のユーザーに替わっても、そのユーザーが操作できないようにする
+            logger.warning("保存済みのログイン状態を消去できませんでした", exc_info=True)
+        if self._admin_window is not None:
             self._admin_window.close()
-        self._reload_items()
-        self._refresh_attendance()
-        self._refresh_total()
+        self._current_user_id = None
+        self._recorded = None
+        self._open_attendance = None
+        for cell in self._cells:
+            cell.set_quantity(0)
+        if hasattr(self, "_root_pages"):
+            self._root_pages.setCurrentWidget(self._auth_widget)
+            self._auth_widget.show_login()
+            self._auth_widget.refresh()
+
+    def _restore_session(self) -> None:
+        """前回保存したユーザーとGoogleアカウントが現在も有効ならログイン状態を復元する。"""
+        session = self._settings_repository.load_auth_session()
+        if session is None:
+            if self._settings_repository.settings.auth_session:
+                try:
+                    self._settings_repository.clear_auth_session()
+                except OSError:
+                    logger.warning("壊れたログイン状態を消去できませんでした", exc_info=True)
+            return
+        user_id, google_subject = session
+        user = self._repository.get_user(user_id)
+        if user is None or not user.can_login or user.google_subject != google_subject:
+            try:
+                self._settings_repository.clear_auth_session()
+            except OSError:
+                logger.warning("無効になったログイン状態を消去できませんでした", exc_info=True)
+            return
+        self._on_logged_in(user_id)
 
     def _can_open_admin_window(self) -> bool:
-        """選択中のユーザーが管理者メニューを開けるかどうかを返す。
-
-        開けるRankのユーザーが1人もいない間は、最初のユーザーの登録やRankの設定ができるよう、誰でも開ける。
-        """
-        if not any(user.can_manage for user in self._users):
-            return True
+        """ログイン中のユーザーが管理者メニューを開けるかどうかを返す。"""
         user = self._current_user()
         return user is not None and user.can_manage
 
@@ -415,7 +462,7 @@ class RsTab(QWidget):
         """管理者メニューのボタンを、選択中のユーザーのRankに応じて押せるようにする。"""
         can_open = self._can_open_admin_window()
         self._admin_button.setEnabled(can_open)
-        self._admin_button.setToolTip("" if can_open else f"Rank{ADMIN_MIN_RANK}以上のユーザーを選ぶと開ける")
+        self._admin_button.setToolTip("" if can_open else "管理者権限のあるアカウントでログインすると開けます")
 
     def _refresh_attendance(self) -> None:
         """選択中のユーザーの勤怠の状態を読み直し、打刻ボタンと状態表示に反映する。"""
@@ -479,9 +526,11 @@ class RsTab(QWidget):
 
     def _open_admin_window(self) -> None:
         """管理者メニューを開く。既に開いていれば前面に出す。"""
+        if not self._can_open_admin_window():
+            return
         if self._admin_window is None:
             self._admin_window = RsAdminWindow(
-                self._repository, self._settings_repository, self._sync_service, self._now, self
+                self._repository, self._settings_repository, self._now, self
             )
             self._admin_window.master_changed.connect(self.reload_master)
             self._admin_window.sales_changed.connect(self._on_sales_changed)
@@ -493,25 +542,6 @@ class RsTab(QWidget):
             self._admin_window.show()
         self._admin_window.raise_()
         self._admin_window.activateWindow()
-
-    def _join_google(self) -> None:
-        """初回の共有接続を管理者メニューの設定に引き継ぐ。"""
-        if not self._can_open_admin_window():
-            return
-        self._open_admin_window()
-        if self._admin_window is not None:
-            self._admin_window.connect_google()
-
-    def _refresh_google_join_button(self) -> None:
-        """配布先PCの初回接続ボタンを表示する。"""
-        status = self._sync_service.status()
-        self._google_join_button.setVisible(
-            self._has_google_setup
-            and not self._settings_repository.settings.hide_admin_menu
-            and not self._users
-            and status.store is None
-        )
-        self._google_join_button.setEnabled(not status.is_busy)
 
     def _reload_admin_window(self) -> None:
         """管理者メニューを開いたまま記録したときに、表示中の画面へ反映する。"""
@@ -546,7 +576,6 @@ class RsTab(QWidget):
         self._sync_label.setText(f"共有先に送れていない変更が {status.unsent_count}件 あります")
         self._sync_label.setToolTip(status.error or "しばらくの間、共有先と同期できていません。")
         self._sync_label.setVisible(status.is_stale)
-        self._refresh_google_join_button()
 
 
 def _to_content(user: User | None, lines: Sequence[SaleLine]) -> _SaleContent | None:

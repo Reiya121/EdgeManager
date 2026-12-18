@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -10,12 +11,16 @@ import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication, QComboBox, QPushButton, QWidget
+from PySide6.QtWidgets import QApplication, QComboBox, QLabel, QPushButton, QWidget
 
-from plugins.rs_plugin.admin_master import RsItemDialog
+from plugins.rs_plugin.admin_master import RsItemDialog, RsSettingsPage
+from plugins.rs_plugin.admin_sync import RsSyncSection
+from plugins.rs_plugin.auth_widget import RsAuthWidget, _IdentityResult
 from plugins.rs_plugin.calculation import format_copy_text, format_yen
 from plugins.rs_plugin.database import RsDatabase
+from plugins.rs_plugin.google_api import GoogleIdentity
 from plugins.rs_plugin.models import (
+    AuthState,
     AmountDisplay,
     CopyFormat,
     InputType,
@@ -24,10 +29,15 @@ from plugins.rs_plugin.models import (
     ItemPrice,
     ItemTab,
     SaleLine,
+    UserDraft,
 )
 from plugins.rs_plugin.repository import RsRepository
 from plugins.rs_plugin.settings import RsSettingsRepository
-from plugins.rs_plugin.widgets import RsItemCell, RsUserCombo
+from plugins.rs_plugin.plugin_widget import RsPlugin
+from plugins.rs_plugin.sync import RsChangeRecorder, RsSyncEngine
+from plugins.rs_plugin.sync_store import RsFolderStore
+from plugins.rs_plugin.tab import RsTab
+from plugins.rs_plugin.widgets import RsItemCell
 
 
 class AmountDisplayTest(unittest.TestCase):
@@ -78,8 +88,11 @@ class DatabaseExtensionTest(unittest.TestCase):
                                        item_columns INTEGER, is_deleted INTEGER);
                     CREATE TABLE items (item_id TEXT PRIMARY KEY, tab_id TEXT, name TEXT, price INTEGER,
                                         input_type TEXT, sort_order INTEGER, is_active INTEGER, is_deleted INTEGER);
+                    CREATE TABLE users (user_id TEXT PRIMARY KEY, name TEXT, is_active INTEGER,
+                                        rank INTEGER, sort_order INTEGER, is_deleted INTEGER);
                     INSERT INTO tabs VALUES ('tab', '旧タブ', 0, NULL, 0);
                     INSERT INTO items VALUES ('item', 'tab', '旧品目', 1000, 'quantity', 0, 1, 0);
+                    INSERT INTO users VALUES ('user', '旧ユーザー', 1, 3, 0, 0);
                     PRAGMA user_version = 5;
                     """
                 )
@@ -89,10 +102,14 @@ class DatabaseExtensionTest(unittest.TestCase):
             with database.connect() as connection:
                 tab = connection.execute("SELECT min_rank FROM tabs").fetchone()
                 item = connection.execute("SELECT price_options, max_quantity FROM items").fetchone()
+                user = connection.execute(
+                    "SELECT auth_state, google_subject, google_email, pin_salt, pin_hash FROM users"
+                ).fetchone()
                 version = connection.execute("PRAGMA user_version").fetchone()[0]
-            self.assertEqual(version, 6)
+            self.assertEqual(version, 8)
             self.assertEqual(tab[0], 0)
             self.assertEqual(tuple(item), ("[]", 999))
+            self.assertEqual(tuple(user), ("approved", None, None, None, None))
 
 
 class SettingsExtensionTest(unittest.TestCase):
@@ -102,6 +119,104 @@ class SettingsExtensionTest(unittest.TestCase):
             settings = RsSettingsRepository(path)
             settings.save_amount_display(AmountDisplay.COMPACT)
             self.assertEqual(RsSettingsRepository(path).settings.amount_display, AmountDisplay.COMPACT)
+
+    def test_protected_login_session_round_trip_and_clear(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            settings = RsSettingsRepository(path)
+            settings.save_auth_session("user-id", "google-subject")
+
+            saved_text = path.read_text(encoding="utf-8")
+            self.assertNotIn("google-subject", saved_text)
+            self.assertEqual(RsSettingsRepository(path).load_auth_session(), ("user-id", "google-subject"))
+
+            settings.clear_auth_session()
+            self.assertIsNone(RsSettingsRepository(path).load_auth_session())
+
+    def test_admin_settings_does_not_show_the_shared_connection_section(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            app = QApplication.instance() or QApplication([])
+            page = RsSettingsPage(RsSettingsRepository(Path(directory) / "settings.json"))
+            self.assertIsNone(page.findChild(RsSyncSection))
+            page.close()
+            self.assertIsNotNone(app)
+
+
+class AuthenticationTest(unittest.TestCase):
+    def test_registration_requires_admin_approval_before_google_login(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = RsDatabase(Path(directory) / "rs.db")
+            database.prepare()
+            repository = RsRepository(database)
+
+            self.assertFalse(repository.has_manager_login())
+            manager_id = repository.bootstrap_manager("google-manager", "manager@example.com", name="管理者")
+            self.assertTrue(repository.has_manager_login())
+            self.assertEqual(repository.authenticate_google("google-manager").user_id, manager_id)
+            self.assertIsNone(repository.authenticate_google("other-account"))
+
+            user_id = repository.request_access("申請者", "google-user", "user@example.com")
+            with self.assertRaises(sqlite3.IntegrityError):
+                repository.request_access("別ユーザー", "google-user", "user@example.com")
+            self.assertEqual(repository.auth_state_for_google("google-user"), AuthState.PENDING)
+            self.assertIsNone(repository.authenticate_google("google-user"))
+            self.assertNotIn(user_id, [user.user_id for user in repository.list_users(active_only=True)])
+
+            repository.approve_user(user_id)
+            self.assertEqual(repository.authenticate_google("google-user").user_id, user_id)
+            self.assertIn(user_id, [user.user_id for user in repository.list_users(active_only=True)])
+            self.assertEqual(repository.get_user(user_id).google_email, "user@example.com")
+
+    def test_existing_user_can_claim_name_and_manager_can_request_google_reregistration(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = RsDatabase(Path(directory) / "rs.db")
+            database.prepare()
+            repository = RsRepository(database)
+            manager_id = repository.add_user(UserDraft("既存管理者", 3, True))
+            repository.bootstrap_manager("google-manager", "manager@example.com", manager_id)
+            user_id = repository.add_user(UserDraft("既存ユーザー", 0, True))
+
+            self.assertIsNone(repository.authenticate_google("google-user"))
+            self.assertEqual(
+                repository.request_access("既存ユーザー", "google-user", "user@example.com"), user_id
+            )
+            repository.approve_user(user_id)
+            self.assertIsNotNone(repository.authenticate_google("google-user"))
+
+            repository.reset_google_account(user_id)
+            self.assertIsNone(repository.authenticate_google("google-user"))
+            self.assertEqual(
+                repository.request_access("既存ユーザー", "new-google-user", "new@example.com"), user_id
+            )
+            self.assertEqual(repository.auth_state_for_google("new-google-user"), AuthState.PENDING)
+
+    def test_authentication_state_is_included_in_sync_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = RsDatabase(Path(directory) / "rs.db")
+            database.prepare()
+            recorder = RsChangeRecorder()
+            repository = RsRepository(database, recorder)
+            engine = RsSyncEngine(database, recorder)
+            user_id = repository.bootstrap_manager("google-manager", "manager@example.com", name="管理者")
+
+            user_row = next(row for row in engine.outgoing(10) if row.record_id == user_id)
+            data = json.loads(user_row.data)
+            self.assertEqual(data["auth_state"], "approved")
+            self.assertEqual(data["google_subject"], "google-manager")
+            self.assertEqual(data["google_email"], "manager@example.com")
+            self.assertNotIn("pin", user_row.data)
+
+
+class SyncFormatTest(unittest.TestCase):
+    def test_old_folder_store_is_upgraded_before_authentication_data_is_shared(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            info_path = folder / "info.json"
+            info_path.write_text('{"format_version": 1, "note": "old"}', encoding="utf-8")
+
+            RsFolderStore(folder).prepare("PC_11111111")
+
+            self.assertEqual(json.loads(info_path.read_text(encoding="utf-8"))["format_version"], 3)
 
 
 class WidgetExtensionTest(unittest.TestCase):
@@ -142,11 +257,44 @@ class WidgetExtensionTest(unittest.TestCase):
         single_cell.set_quantity(1)
         self.assertEqual(single_cell.to_sale_line().name, "単一価格")
 
-    def test_user_combo_is_searchable_and_shows_many_choices(self) -> None:
-        combo = RsUserCombo()
-        self.assertTrue(combo.isEditable())
-        self.assertEqual(combo.insertPolicy(), QComboBox.InsertPolicy.NoInsert)
-        self.assertGreaterEqual(combo.maxVisibleItems(), 20)
+    def test_plugin_is_gated_until_authenticated_and_logout_hides_features(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            plugin = RsPlugin(Path(directory))
+            auth = plugin.findChild(RsAuthWidget)
+            tab = plugin.findChild(RsTab)
+            self.assertIsNotNone(auth)
+            self.assertIsNotNone(tab)
+            self.assertIs(tab._root_pages.currentWidget(), auth)
+
+            auth._setup_name.setText("管理者")
+            manager_identity = GoogleIdentity("google-manager", "manager@example.com")
+            auth._finish_setup(manager_identity)
+            self.assertIs(tab._root_pages.currentWidget(), tab._app_page)
+            self.assertTrue(tab._can_open_admin_window())
+            top_bar = tab.findChild(QWidget, "toolBar")
+            bottom_bar = tab.findChild(QWidget, "rsBottomBar")
+            self.assertNotIn(tab._logout_button, top_bar.findChildren(QPushButton))
+            self.assertIn(tab._logout_button, bottom_bar.findChildren(QPushButton))
+            self.assertEqual(tab._user_label.text(), "管理者")
+            self.assertNotIn("ログイン中:", tab._user_label.text())
+
+            plugin.close()
+            restored_plugin = RsPlugin(Path(directory))
+            restored_tab = restored_plugin.findChild(RsTab)
+            self.assertIs(restored_tab._root_pages.currentWidget(), restored_tab._app_page)
+            self.assertEqual(restored_tab._user_label.text(), "管理者")
+
+            restored_tab._logout()
+            restored_plugin.close()
+            logged_out_plugin = RsPlugin(Path(directory))
+            logged_out_auth = logged_out_plugin.findChild(RsAuthWidget)
+            logged_out_tab = logged_out_plugin.findChild(RsTab)
+            self.assertIs(logged_out_tab._root_pages.currentWidget(), logged_out_auth)
+
+            logged_out_auth._google_purpose = "login"
+            logged_out_auth._on_google_authorized(_IdentityResult(identity=manager_identity))
+            self.assertIs(logged_out_tab._root_pages.currentWidget(), logged_out_tab._app_page)
+            logged_out_plugin.close()
 
     def test_item_dialog_has_structured_prices_and_clearly_disables_max_for_checkbox(self) -> None:
         parent = QWidget()

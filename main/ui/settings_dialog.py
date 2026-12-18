@@ -71,6 +71,9 @@ class SettingsDialog(QDialog):
         }
         self._global_hotkey_edit = QKeySequenceEdit()
         self._global_hotkey_edit.setMaximumSequenceLength(1)
+        # Qtの既定ではTab/Backtabを「入力確定」として扱うため、Ctrl+Tab等を記録できない。
+        # すべて通常のキー入力として受け取り、確定はダイアログのOKボタンで行う。
+        self._global_hotkey_edit.setFinishingKeyCombinations([])
         self._global_hotkey_edit.setClearButtonEnabled(True)
         self._global_hotkey_edit.setToolTip(
             "フルスクリーン中などでもパネルを強制表示します。空欄にすると無効になります。"

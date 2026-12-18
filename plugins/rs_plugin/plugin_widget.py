@@ -30,7 +30,7 @@ class RsPlugin(EdgeManagerPlugin):
     """
 
     DISPLAY_NAME = PLUGIN_NAME
-    VERSION = "1.2.0"
+    VERSION = "1.4.1"
     ORDER_PRIORITY = 70
     STYLESHEET = WIDGETS_STYLESHEET
 

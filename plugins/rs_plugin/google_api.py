@@ -69,6 +69,15 @@ class GoogleAuthorization:
     account_email: str
 
 
+@dataclass(frozen=True)
+class GoogleIdentity:
+    """Googleログインで確認したアカウント。"""
+
+    subject: str
+    """Googleがアカウントへ割り当てた、メール変更後も変わらない固有ID。"""
+    email: str
+
+
 class GoogleApiSession:
     """更新トークンを使い、認証付きの JSON リクエストを送る。"""
 
@@ -145,6 +154,39 @@ def load_client_credentials(path: Path) -> GoogleClientCredentials:
 
 def authorize(credentials: GoogleClientCredentials) -> GoogleAuthorization:
     """ブラウザで Google アカウントの同意を得て、更新トークンを取得する。"""
+    token_data, profile = _authorize_account(credentials, _SCOPES, needs_refresh_token=True)
+    _check_sheets_scope(token_data)
+    access_token = token_data["access_token"]
+    refresh_token = token_data["refresh_token"]
+    expires_at = time.time() + _positive_number(token_data.get("expires_in"), 3600)
+    email = profile.get("email")
+    account_email = email if isinstance(email, str) else ""
+    return GoogleAuthorization(credentials, refresh_token, access_token, expires_at, account_email)
+
+
+def authorize_identity(credentials: GoogleClientCredentials) -> GoogleIdentity:
+    """ブラウザで選択したGoogleアカウントの固有IDと確認済みメールを返す。"""
+    _token_data, profile = _authorize_account(credentials, ("openid", "email"), needs_refresh_token=False)
+    subject = profile.get("sub")
+    email = profile.get("email")
+    if (
+        not isinstance(subject, str)
+        or not subject
+        or not isinstance(email, str)
+        or not email
+        or profile.get("email_verified") is not True
+    ):
+        raise GoogleApiError("Googleアカウントの確認済みメールアドレスを取得できませんでした。")
+    return GoogleIdentity(subject, email.lower())
+
+
+def _authorize_account(
+    credentials: GoogleClientCredentials,
+    scopes: tuple[str, ...],
+    *,
+    needs_refresh_token: bool,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """ループバック認証を行い、トークン応答とアカウント情報を返す。"""
     verifier = _url_token(64)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii").rstrip("=")
     state = _url_token(32)
@@ -189,9 +231,9 @@ def authorize(credentials: GoogleClientCredentials) -> GoogleAuthorization:
             "client_id": credentials.client_id,
             "redirect_uri": redirect_uri,
             "response_type": "code",
-            "scope": " ".join(_SCOPES),
-            "access_type": "offline",
-            "prompt": "select_account consent",
+            "scope": " ".join(scopes),
+            "access_type": "offline" if needs_refresh_token else "online",
+            "prompt": "select_account consent" if needs_refresh_token else "select_account",
             "state": state,
             "code_challenge": challenge,
             "code_challenge_method": "S256",
@@ -219,16 +261,14 @@ def authorize(credentials: GoogleClientCredentials) -> GoogleAuthorization:
             "redirect_uri": redirect_uri,
         },
     )
-    _check_sheets_scope(token_data)
     access_token = token_data.get("access_token")
     refresh_token = token_data.get("refresh_token")
-    if not isinstance(access_token, str) or not access_token or not isinstance(refresh_token, str) or not refresh_token:
+    if not isinstance(access_token, str) or not access_token:
+        raise GoogleApiError("Googleから認証結果を受け取れませんでした。もう一度ログインしてください。")
+    if needs_refresh_token and (not isinstance(refresh_token, str) or not refresh_token):
         raise GoogleApiError("Google から継続利用に必要な認証情報を受け取れませんでした。もう一度接続してください。")
-    expires_at = time.time() + _positive_number(token_data.get("expires_in"), 3600)
     profile = _request_json("GET", _USERINFO_ENDPOINT, access_token=access_token)
-    email = profile.get("email")
-    account_email = email if isinstance(email, str) else ""
-    return GoogleAuthorization(credentials, refresh_token, access_token, expires_at, account_email)
+    return token_data, profile
 
 
 def _check_sheets_scope(token_data: dict[str, Any]) -> None:

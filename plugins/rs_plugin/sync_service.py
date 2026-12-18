@@ -32,7 +32,7 @@ _CONNECTED_KEY = "connected"
 _FIRST_SYNC_DELAY = timedelta(seconds=1)
 """起動してから最初に同期するまでの待ち時間。"""
 _TARGET_MISMATCH_MESSAGE = (
-    "このPCのデータは、別の共有先に接続していたものです。管理者メニューの「設定」から、接続し直してください。"
+    "このPCのデータは、別の共有先に接続していたものです。配布元へ連絡し、正しい共有設定へ戻してください。"
 )
 _MAX_BACKOFF_EXPONENT = 10
 """失敗が続いたときに間隔を延ばす倍率（2のべき）の上限。延ばした間隔は`SYNC_MAX_INTERVAL`までにする。"""

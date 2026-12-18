@@ -15,7 +15,13 @@ from zipfile import ZipFile
 from main.core import PluginLoader, write_json_object
 from main.utility.pack_rs_plugin import pack_connected_plugin
 from plugins.rs_plugin import google_api
-from plugins.rs_plugin.google_api import GoogleClientCredentials, protect_secret, unprotect_secret
+from plugins.rs_plugin.google_api import (
+    GoogleApiError,
+    GoogleClientCredentials,
+    authorize_identity,
+    protect_secret,
+    unprotect_secret,
+)
 from plugins.rs_plugin.sync import SyncRow
 from plugins.rs_plugin.sync_store import (
     GOOGLE_SETUP_FILE_NAME,
@@ -56,6 +62,20 @@ class GooglePermissionTest(unittest.TestCase):
                 with self.assertRaisesRegex(google_api.GoogleApiError, "同意画面"):
                     session.request_json("GET", "https://sheets.googleapis.com/v4/spreadsheets/example")
                 request.assert_not_called()
+
+    def test_identity_login_uses_verified_google_subject_and_email(self) -> None:
+        """表示メールではなくGoogle固有IDも取得し、未確認メールを拒否する。"""
+        credentials = GoogleClientCredentials("client-id", "secret")
+        profile = {"sub": "google-subject", "email": "User@Example.com", "email_verified": True}
+        with patch.object(google_api, "_authorize_account", return_value=({"access_token": "token"}, profile)):
+            identity = authorize_identity(credentials)
+        self.assertEqual(identity.subject, "google-subject")
+        self.assertEqual(identity.email, "user@example.com")
+
+        profile["email_verified"] = False
+        with patch.object(google_api, "_authorize_account", return_value=({"access_token": "token"}, profile)):
+            with self.assertRaises(GoogleApiError):
+                authorize_identity(credentials)
 
 
 class _FakeGoogleSession:
@@ -178,7 +198,7 @@ class CurrentEdgeManagerCompatibilityTest(unittest.TestCase):
         discovered = loader.discover()
         self.assertIn("rs_plugin", discovered)
         self.assertFalse([failure for failure in loader.failures if failure.plugin_id == "rs_plugin"])
-        self.assertEqual(discovered["rs_plugin"].plugin_class.VERSION, "1.2.0")
+        self.assertEqual(discovered["rs_plugin"].plugin_class.VERSION, "1.4.1")
 
     def test_private_package_includes_setup_without_creators_token(self) -> None:
         """配布用アーカイブから、別PCで使うOAuth設定と共有先だけを読み込める。"""

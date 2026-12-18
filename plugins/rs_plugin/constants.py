@@ -32,7 +32,7 @@ MAX_ITEM_COLUMNS = 10
 FORGOTTEN_CLOCK_OUT_AFTER = timedelta(hours=16)
 """出勤からこれ以上経って退勤を押した場合は、打刻忘れとみなして退勤日時を入力してもらう。"""
 
-SYNC_FORMAT_VERSION = 1
+SYNC_FORMAT_VERSION = 3
 """共有先に書き込む変更の形式の版。これより新しい版の共有先には接続しない。"""
 SYNC_SHEET_PREFIX = "PC_"
 """共有先で、PCごとの変更を置くシートの名前の先頭。後ろにPCのIDの先頭8文字を付ける。"""

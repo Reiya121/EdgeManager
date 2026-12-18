@@ -15,6 +15,7 @@ from .database import RsDatabase
 from .models import (
     Attendance,
     AttendanceDraft,
+    AuthState,
     InputType,
     Item,
     ItemDraft,
@@ -74,7 +75,161 @@ class RsRepository:
                 f"SELECT * FROM users WHERE {_VISIBLE_USER} ORDER BY sort_order, user_id"
             ).fetchall()
         users = [_to_user(row) for row in rows]
-        return [user for user in users if user.is_active] if active_only else users
+        return [user for user in users if user.can_login] if active_only else users
+
+    def get_user(self, user_id: str) -> User | None:
+        """IDに対応する表示対象のユーザーを返す。"""
+        with self._database.connect() as connection:
+            row = connection.execute(
+                f"SELECT * FROM users WHERE user_id = ? AND {_VISIBLE_USER}", (user_id,)
+            ).fetchone()
+        return _to_user(row) if row is not None else None
+
+    def authenticate_google(self, google_subject: str) -> User | None:
+        """Google固有IDに対応するログイン可能なユーザーを返す。"""
+        with self._database.connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM users WHERE google_subject = ? AND is_deleted = 0", (google_subject,)
+            ).fetchall()
+        user = _to_user(rows[0]) if len(rows) == 1 else None
+        return user if user is not None and user.can_login else None
+
+    def auth_state_for_google(self, google_subject: str) -> AuthState | None:
+        """Google固有IDが一意に紐づいていれば承認状態を返す。"""
+        with self._database.connect() as connection:
+            rows = connection.execute(
+                "SELECT auth_state FROM users WHERE google_subject = ? AND is_deleted = 0", (google_subject,)
+            ).fetchall()
+        return AuthState(rows[0]["auth_state"]) if len(rows) == 1 else None
+
+    def request_access(self, name: str, google_subject: str, google_email: str) -> str:
+        """利用申請を作成し、対象ユーザーのIDを返す。
+
+        同名の既存ユーザーにGoogleアカウントが無ければ、そのユーザーを申請対象として引き継ぐ。
+        """
+        name = name.strip()
+        if not name:
+            raise sqlite3.IntegrityError("ユーザー名を入力してください")
+        google_subject = google_subject.strip()
+        google_email = google_email.strip().lower()
+        if not google_subject or not google_email:
+            raise sqlite3.IntegrityError("Googleアカウントを確認できません")
+        with self._writing() as connection:
+            if connection.execute(
+                "SELECT EXISTS (SELECT 1 FROM users WHERE google_subject = ? AND is_deleted = 0)",
+                (google_subject,),
+            ).fetchone()[0]:
+                raise sqlite3.IntegrityError("このGoogleアカウントは登録済みです")
+            rows = connection.execute(
+                f"SELECT * FROM users WHERE {_VISIBLE_USER} AND name = ?", (name,)
+            ).fetchall()
+            if len(rows) > 1:
+                raise sqlite3.IntegrityError("同じ名前のユーザーが複数いるため申請できません")
+            if rows:
+                row = rows[0]
+                if row["google_subject"] is not None:
+                    message = "このユーザー名は承認待ちです" if row["auth_state"] == "pending" else "登録済みです"
+                    raise sqlite3.IntegrityError(message)
+                user_id = row["user_id"]
+                connection.execute(
+                    "UPDATE users SET auth_state = 'pending', google_subject = ?, google_email = ?,"
+                    " is_active = 1, is_deleted = 0 WHERE user_id = ?",
+                    (google_subject, google_email, user_id),
+                )
+            else:
+                user_id = _new_id()
+                connection.execute(
+                    "INSERT INTO users"
+                    " (user_id, name, rank, is_active, auth_state, google_subject, google_email, sort_order)"
+                    " SELECT ?, ?, 0, 1, 'pending', ?, ?, COALESCE(MAX(sort_order), -1) + 1 FROM users",
+                    (user_id, name, google_subject, google_email),
+                )
+            self._recorder.record(connection, "users", user_id)
+        return user_id
+
+    def approve_user(self, user_id: str) -> None:
+        """承認待ちの利用申請を承認する。"""
+        with self._writing() as connection:
+            cursor = connection.execute(
+                "UPDATE users SET auth_state = 'approved', is_active = 1"
+                " WHERE user_id = ? AND auth_state = 'pending' AND google_subject IS NOT NULL AND is_deleted = 0",
+                (user_id,),
+            )
+            if not cursor.rowcount:
+                raise sqlite3.IntegrityError("承認待ちの利用申請ではありません")
+            self._recorder.record(connection, "users", user_id)
+
+    def reset_google_account(self, user_id: str) -> None:
+        """Googleアカウントの紐づけを消し、同じ名前で再申請できる状態にする。"""
+        with self._writing() as connection:
+            connection.execute(
+                "UPDATE users SET auth_state = 'approved', google_subject = NULL, google_email = NULL WHERE user_id = ?",
+                (user_id,),
+            )
+            self._recorder.record(connection, "users", user_id)
+
+    def has_manager_login(self) -> bool:
+        """ログインできる有効な管理者が1人以上いるか返す。"""
+        with self._database.connect() as connection:
+            return bool(
+                connection.execute(
+                    "SELECT EXISTS (SELECT 1 FROM users WHERE is_deleted = 0 AND is_active = 1"
+                    " AND rank >= 3 AND auth_state = 'approved' AND google_subject IS NOT NULL)"
+                ).fetchone()[0]
+            )
+
+    def list_bootstrap_managers(self) -> list[User]:
+        """初回管理者設定でGoogleアカウントを紐づけられる既存管理者を返す。"""
+        return [user for user in self.list_users() if user.is_active and user.rank >= 3]
+
+    def bootstrap_manager(
+        self,
+        google_subject: str,
+        google_email: str,
+        user_id: str | None = None,
+        name: str = "",
+    ) -> str:
+        """ログイン可能な管理者がいない環境で、最初のGoogleアカウントを設定する。"""
+        google_subject = google_subject.strip()
+        google_email = google_email.strip().lower()
+        if not google_subject or not google_email:
+            raise sqlite3.IntegrityError("Googleアカウントを確認できません")
+        with self._writing() as connection:
+            has_manager = connection.execute(
+                "SELECT EXISTS (SELECT 1 FROM users WHERE is_deleted = 0 AND is_active = 1"
+                " AND rank >= 3 AND auth_state = 'approved' AND google_subject IS NOT NULL)"
+            ).fetchone()[0]
+            if has_manager:
+                raise sqlite3.IntegrityError("初回管理者設定は完了しています")
+            if connection.execute(
+                "SELECT EXISTS (SELECT 1 FROM users WHERE google_subject = ? AND is_deleted = 0"
+                " AND (? IS NULL OR user_id != ?))",
+                (google_subject, user_id, user_id),
+            ).fetchone()[0]:
+                raise sqlite3.IntegrityError("このGoogleアカウントは登録済みです")
+            if user_id is not None:
+                cursor = connection.execute(
+                    "UPDATE users SET auth_state = 'approved', google_subject = ?, google_email = ?, is_deleted = 0"
+                    " WHERE user_id = ? AND is_active = 1 AND rank >= 3",
+                    (google_subject, google_email, user_id),
+                )
+                if not cursor.rowcount:
+                    raise sqlite3.IntegrityError("管理者ユーザーを設定できません")
+                manager_id = user_id
+            else:
+                name = name.strip()
+                if not name:
+                    raise sqlite3.IntegrityError("管理者名を入力してください")
+                _check_user_name(connection, name, None)
+                manager_id = _new_id()
+                connection.execute(
+                    "INSERT INTO users"
+                    " (user_id, name, rank, is_active, auth_state, google_subject, google_email, sort_order)"
+                    " SELECT ?, ?, 4, 1, 'approved', ?, ?, COALESCE(MAX(sort_order), -1) + 1 FROM users",
+                    (manager_id, name, google_subject, google_email),
+                )
+            self._recorder.record(connection, "users", manager_id)
+        return manager_id
 
     def add_user(self, draft: UserDraft) -> str:
         """ユーザーを末尾に追加し、そのIDを返す。同じ名前のユーザーがいれば`sqlite3.IntegrityError`になる。"""
@@ -590,6 +745,9 @@ def _to_user(row: sqlite3.Row) -> User:
         name=row["name"],
         rank=row["rank"],
         is_active=bool(row["is_active"]) and not row["is_deleted"],
+        auth_state=AuthState(row["auth_state"]),
+        google_subject=row["google_subject"] or "",
+        google_email=row["google_email"] or "",
     )
 
 

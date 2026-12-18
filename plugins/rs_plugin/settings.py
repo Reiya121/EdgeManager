@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import json
 import logging
 from pathlib import Path
 from typing import Any
 
 from main.core import read_json_object, write_json_object
 
+from .google_api import GoogleApiError, protect_secret, unprotect_secret
 from .models import AmountDisplay, CopyFormat
 
 logger = logging.getLogger(__name__)
@@ -25,6 +27,8 @@ class RsSettings:
     """画面上の金額を全桁で出すか、万円・億円へ自動変換するか。"""
     last_user_id: str | None = None
     """最後に選んだユーザー。次回の起動時に選択しておく。"""
+    auth_session: str = ""
+    """DPAPIで保護したログインセッション。Googleのアクセストークンではない。"""
 
     # ====================
     # Public
@@ -36,6 +40,7 @@ class RsSettings:
             "copy_format": self.copy_format.value,
             "amount_display": self.amount_display.value,
             "last_user_id": self.last_user_id,
+            "auth_session": self.auth_session,
         }
 
     @classmethod
@@ -46,6 +51,7 @@ class RsSettings:
         copy_format = data.get("copy_format")
         amount_display = data.get("amount_display")
         last_user_id = data.get("last_user_id")
+        auth_session = data.get("auth_session")
         return cls(
             hide_admin_menu=hide_admin_menu if isinstance(hide_admin_menu, bool) else default.hide_admin_menu,
             copy_format=next((member for member in CopyFormat if member.value == copy_format), default.copy_format),
@@ -53,6 +59,7 @@ class RsSettings:
                 (member for member in AmountDisplay if member.value == amount_display), default.amount_display
             ),
             last_user_id=last_user_id if isinstance(last_user_id, str) else default.last_user_id,
+            auth_session=auth_session if isinstance(auth_session, str) else default.auth_session,
         )
 
 
@@ -109,6 +116,36 @@ class RsSettingsRepository:
         """
         self._settings = replace(self._settings, last_user_id=user_id)
         self._save("last_user_id", user_id)
+
+    def load_auth_session(self) -> tuple[str, str] | None:
+        """保護済みセッションからユーザーIDとGoogle固有IDを復元する。"""
+        if not self._settings.auth_session:
+            return None
+        try:
+            data = json.loads(unprotect_secret(self._settings.auth_session))
+        except (GoogleApiError, ValueError, TypeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        user_id = data.get("user_id")
+        google_subject = data.get("google_subject")
+        if not isinstance(user_id, str) or not user_id or not isinstance(google_subject, str) or not google_subject:
+            return None
+        return user_id, google_subject
+
+    def save_auth_session(self, user_id: str, google_subject: str) -> None:
+        """次回起動時に復元するローカルセッションをDPAPIで保護して保存する。"""
+        payload = json.dumps(
+            {"user_id": user_id, "google_subject": google_subject}, ensure_ascii=False, separators=(",", ":")
+        )
+        protected = protect_secret(payload)
+        self._settings = replace(self._settings, auth_session=protected)
+        self._save("auth_session", protected)
+
+    def clear_auth_session(self) -> None:
+        """明示的なログアウト後にセッションを復元しないよう消去する。"""
+        self._settings = replace(self._settings, auth_session="")
+        self._save("auth_session", "")
 
     # ====================
     # Private

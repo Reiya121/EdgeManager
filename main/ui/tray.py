@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import logging
 from pathlib import Path
 
@@ -62,6 +63,28 @@ def _build_paused_icon(icon: QtGui.QIcon) -> QtGui.QIcon:
     """停止中の状態を表す、グレーアウトしたアイコンを作る。"""
     pixmap = icon.pixmap(QtCore.QSize(_PAUSED_ICON_SIZE, _PAUSED_ICON_SIZE), QtGui.QIcon.Mode.Disabled)
     return QtGui.QIcon(pixmap)
+
+
+def _defer_until_tray_menu_closed(callback: Callable[[], None]) -> None:
+    """トレイメニューのアクション処理を抜けた後に、メニューを作り直す処理を実行する。"""
+    QtCore.QTimer.singleShot(0, callback)
+
+
+def _prepare_attention_dialog(dialog: QtWidgets.QMessageBox) -> None:
+    """フルスクリーンの背後で待機状態にならない確認・結果ダイアログにする。"""
+    dialog.setOption(QtWidgets.QMessageBox.Option.DontUseNativeDialog)
+    dialog.setWindowModality(QtCore.Qt.WindowModality.ApplicationModal)
+    dialog.setWindowFlags(
+        dialog.windowFlags() | QtCore.Qt.WindowType.WindowStaysOnTopHint
+    )
+
+
+def _exec_attention_dialog(dialog: QtWidgets.QMessageBox) -> None:
+    """最前面化を明示してダイアログを実行する。"""
+    _prepare_attention_dialog(dialog)
+    QtCore.QTimer.singleShot(0, dialog.raise_)
+    QtCore.QTimer.singleShot(0, dialog.activateWindow)
+    dialog.exec()
 
 
 class _ReleaseUpdateThread(QtCore.QThread):
@@ -298,7 +321,7 @@ class SystemTrayIcon(QtCore.QObject):
         self._plugin_update_action.setEnabled(
             self._plugin_updater is not None and self._plugin_update_thread is None and bool(discovered_plugins)
         )
-        self._plugin_menu.addAction("再読み込み", self._reload_plugins)
+        self._plugin_menu.addAction("再読み込み", lambda: self._reload_plugins(show_dialog=True))
 
     def _build_plugin_dirs_menu(self) -> None:
         """追加で登録したプラグインフォルダの一覧と、フォルダを追加する項目を構築する。
@@ -354,15 +377,29 @@ class SystemTrayIcon(QtCore.QObject):
         self._plugin_manager.set_enabled(plugin_id, checked)
         self._plugin_host.sync_tabs()
 
-    def _reload_plugins(self) -> None:
-        """プラグインを探索し直してタブを作り直し、メニューにも反映する。"""
+    def _reload_plugins(self, *, show_dialog: bool = False) -> None:
+        """トレイメニューが閉じてから、プラグインの再読み込みを実行する。"""
+        _defer_until_tray_menu_closed(lambda: self._perform_reload_plugins(show_dialog=show_dialog))
+
+    def _perform_reload_plugins(self, *, show_dialog: bool) -> None:
+        """プラグインを探索し直してタブとメニューを作り直す。"""
         assert self._plugin_manager is not None
         assert self._plugin_host is not None
         self._plugin_host.reload_plugins()
         self._build_plugin_menu()
         self._build_plugin_dirs_menu()
         count = len(self._plugin_manager.discovered_plugins)
-        self._backend.show_message(_APP_NAME, _RELOADED_MESSAGE_FORMAT.format(count=count))
+        message = _RELOADED_MESSAGE_FORMAT.format(count=count)
+        if show_dialog:
+            self._show_attention_message(message)
+        else:
+            self._backend.show_message(_APP_NAME, message)
+
+    def _show_attention_message(self, message: str, *, warning: bool = False) -> None:
+        """手動操作の結果を、フルスクリーンより手前で確認できるよう表示する。"""
+        icon = QtWidgets.QMessageBox.Icon.Warning if warning else QtWidgets.QMessageBox.Icon.Information
+        dialog = QtWidgets.QMessageBox(icon, _APP_NAME, message, QtWidgets.QMessageBox.StandardButton.Ok)
+        _exec_attention_dialog(dialog)
 
     def _on_plugins_failed(self, names: list[str]) -> None:
         """読み込み・生成に失敗したプラグインを、ログの場所と合わせて警告の通知で知らせる。"""
@@ -397,7 +434,10 @@ class SystemTrayIcon(QtCore.QObject):
             message = f"プラグインを更新しました: {changes}"
             if result.errors:
                 message += "\n一部の更新に失敗しました: " + "、".join(result.errors)
-            self._backend.show_message(_APP_NAME, message, warning=bool(result.errors))
+            if self._manual_plugin_update_check:
+                self._show_attention_message(message, warning=bool(result.errors))
+            else:
+                self._backend.show_message(_APP_NAME, message, warning=bool(result.errors))
         elif self._manual_plugin_update_check and result.status in (
             PluginUpdateStatus.UP_TO_DATE,
             PluginUpdateStatus.NO_PLUGINS,
@@ -405,10 +445,14 @@ class SystemTrayIcon(QtCore.QObject):
             message = "プラグインは最新版です。" if result.status is PluginUpdateStatus.UP_TO_DATE else (
                 "自動更新対象のプラグインがありません。"
             )
-            self._backend.show_message(_APP_NAME, message)
+            self._show_attention_message(message)
         elif result.status is PluginUpdateStatus.ERROR:
             details = result.message or "、".join(result.errors) or "詳細はログを確認してください。"
-            self._backend.show_message(_APP_NAME, f"プラグインの更新に失敗しました。\n{details}", warning=True)
+            message = f"プラグインの更新に失敗しました。\n{details}"
+            if self._manual_plugin_update_check:
+                self._show_attention_message(message, warning=True)
+            else:
+                self._backend.show_message(_APP_NAME, message, warning=True)
 
     def _on_plugin_update_thread_finished(self) -> None:
         """プラグイン更新スレッドを解放する。"""
@@ -499,12 +543,11 @@ class SystemTrayIcon(QtCore.QObject):
                 _APP_NAME,
                 _UPDATE_READY_MESSAGE.format(version=result.version),
             )
-            dialog.setOption(QtWidgets.QMessageBox.Option.DontUseNativeDialog)
             apply_button = dialog.addButton("今すぐ更新", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
             later_button = dialog.addButton("後で", QtWidgets.QMessageBox.ButtonRole.RejectRole)
             dialog.setDefaultButton(apply_button)
             dialog.setEscapeButton(later_button)
-            dialog.exec()
+            _exec_attention_dialog(dialog)
             if dialog.clickedButton() == apply_button:
                 logger.info("更新の適用が承認されました（version=%s）。", result.version)
                 if self._release_updater is not None and self._release_updater.install_and_restart():
@@ -519,9 +562,12 @@ class SystemTrayIcon(QtCore.QObject):
             else:
                 logger.info("更新の適用が見送られました（version=%s）。", result.version)
         elif manual and result.status is ReleaseUpdateStatus.UP_TO_DATE:
-            self._backend.show_message(_APP_NAME, "最新版です。")
+            self._show_attention_message("最新版です。")
         elif result.status not in (ReleaseUpdateStatus.UP_TO_DATE, ReleaseUpdateStatus.UNAVAILABLE):
-            self._backend.show_message(_APP_NAME, result.message, warning=True)
+            if manual:
+                self._show_attention_message(result.message, warning=True)
+            else:
+                self._backend.show_message(_APP_NAME, result.message, warning=True)
 
     def _on_release_update_thread_finished(self) -> None:
         """更新スレッドを解放し、メニューを再び操作可能にする。"""

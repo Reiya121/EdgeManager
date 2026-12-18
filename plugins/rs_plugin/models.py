@@ -30,6 +30,13 @@ class AmountDisplay(str, Enum):
     COMPACT = "compact"
 
 
+class AuthState(str, Enum):
+    """ユーザーアカウントの管理者承認状態。"""
+
+    PENDING = "pending"
+    APPROVED = "approved"
+
+
 class PeriodUnit(Enum):
     """集計や一覧に表示する期間の長さ。"""
 
@@ -70,6 +77,19 @@ class User(UserDraft):
     """登録済みのユーザー。"""
 
     user_id: str
+    auth_state: AuthState
+    google_subject: str
+    google_email: str
+
+    @property
+    def can_login(self) -> bool:
+        """承認済みのGoogleアカウントでログインできるかどうか。"""
+        return self.is_active and self.auth_state is AuthState.APPROVED and bool(self.google_subject)
+
+    @property
+    def can_manage(self) -> bool:
+        """ログイン後に管理者メニューを開けるかどうか。"""
+        return self.can_login and self.rank >= ADMIN_MIN_RANK
 
 
 @dataclass(frozen=True)

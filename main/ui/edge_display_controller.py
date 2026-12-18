@@ -570,6 +570,15 @@ class EdgeAutoHideController(QObject):
             return
         self._release_keyboard_focus()
 
+        # 強制表示は、通常の端監視では対象外となるモニター間の内側境界にも表示できる。
+        # その境界から設定方向へスライドアウトすると隣のモニター内へ移動してしまい、内部状態だけ
+        # 非表示のまま実ウィンドウが残る。内側境界の場合はアニメーションせず全画面の外へ退避する。
+        if self._current_screen is not None and _has_neighbor_screen(self._current_screen, self._edge):
+            self._stop_animation()
+            self._panel.setGeometry(self._initial_off_screen_geometry())
+            self._current_screen = None
+            return
+
         off_screen_rect = self._off_screen_geometry(self._panel.geometry())
         if not animate:
             self._stop_animation()
