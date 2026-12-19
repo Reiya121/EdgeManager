@@ -83,6 +83,11 @@ class PluginManager:
         """ユーザーが追加で登録したプラグインフォルダの一覧（登録順）。"""
         return list(self._extra_plugin_dirs)
 
+    @property
+    def plugin_dirs(self) -> list[Path]:
+        """既定と追加登録分を合わせた、現在のプラグイン探索フォルダ一覧。"""
+        return list(dict.fromkeys([*self._plugin_dirs, *self._extra_plugin_dirs]))
+
     def add_extra_plugin_dir(self, plugin_dir: Path) -> bool:
         """プラグインを探索するフォルダを追加で登録し、永続化する。
 

@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import threading
 from typing import Any, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
@@ -60,6 +61,27 @@ class PluginUpdateResult:
     message: str = ""
 
 
+@dataclass(frozen=True)
+class AvailablePlugin:
+    """GitHub Releasesで公開されている、インストール可能なプラグイン。"""
+
+    plugin_id: str
+    name: str
+    description: str
+    version: str
+    download_url: str
+    size: int
+    digest: str = ""
+
+
+@dataclass(frozen=True)
+class PluginCatalogResult:
+    """公開プラグイン一覧の取得結果。"""
+
+    plugins: tuple[AvailablePlugin, ...] = ()
+    message: str = ""
+
+
 class GitHubPluginUpdater:
     """規約に合うReleaseを探し、インストール済みプラグインを更新する。"""
 
@@ -73,6 +95,76 @@ class GitHubPluginUpdater:
         self._repository = repository
         self._plugins_dir = plugins_dir
         self._timeout_seconds = timeout_seconds
+        self._install_lock = threading.Lock()
+
+    def fetch_catalog(self) -> PluginCatalogResult:
+        """公開済みReleaseから、インストール可能なプラグインの最新版一覧を取得する。"""
+        try:
+            releases = self._request_releases()
+            latest = self._latest_releases(releases)
+            oldest = self._oldest_releases(releases)
+            plugins: list[AvailablePlugin] = []
+            for plugin_id, (_parsed, version_text, release) in latest.items():
+                asset = self._find_asset(release, f"{plugin_id}{PLUGIN_ARCHIVE_SUFFIX}")
+                if asset is None:
+                    continue
+                try:
+                    download_url, size, digest = self._asset_details(asset)
+                except (TypeError, ValueError):
+                    logger.warning("不正なRelease assetをカタログから除外しました: %s", plugin_id)
+                    continue
+                latest_name, _latest_description = _catalog_text(release, plugin_id)
+                metadata_release = oldest.get(plugin_id, (_parsed, version_text, release))[2]
+                oldest_name, description = _catalog_text(metadata_release, plugin_id)
+                # 更新Releaseの本文が修正内容だけでも、初版で指定した表示名を引き継ぐ。
+                name = latest_name if latest_name != plugin_id else oldest_name
+                plugins.append(
+                    AvailablePlugin(
+                        plugin_id=plugin_id,
+                        name=name,
+                        description=description,
+                        version=version_text,
+                        download_url=download_url,
+                        size=size,
+                        digest=digest,
+                    )
+                )
+            return PluginCatalogResult(
+                tuple(sorted(plugins, key=lambda plugin: (plugin.name.casefold(), plugin.plugin_id.casefold())))
+            )
+        except HTTPError as exc:
+            logger.warning("プラグインカタログの取得に失敗しました: HTTP %s", exc.code)
+            return PluginCatalogResult(message=f"GitHubへの接続に失敗しました（HTTP {exc.code}）。")
+        except (URLError, TimeoutError):
+            logger.warning("プラグインカタログの取得に失敗しました。", exc_info=True)
+            return PluginCatalogResult(message="GitHubへの接続に失敗しました。")
+        except (OSError, TypeError, ValueError, json.JSONDecodeError):
+            logger.exception("プラグインカタログの取得に失敗しました。")
+            return PluginCatalogResult(message="プラグイン一覧を取得できませんでした。")
+
+    def install_plugin(self, plugin: AvailablePlugin, plugins_dir: Path) -> None:
+        """選択した探索フォルダへプラグインを安全にインストールする。"""
+        asset = {
+            "browser_download_url": plugin.download_url,
+            "size": plugin.size,
+            "digest": plugin.digest,
+        }
+        with self._install_lock:
+            self._download_and_install(plugin.plugin_id, asset, plugins_dir)
+
+    def uninstall_plugin(self, plugin_id: str, plugins_dir: Path) -> None:
+        """選択した探索フォルダから、単一ファイル版プラグインだけを削除する。"""
+        with self._install_lock:
+            root = plugins_dir.resolve()
+            archive_path = (root / f"{plugin_id}{PLUGIN_ARCHIVE_SUFFIX}").resolve()
+            try:
+                archive_path.relative_to(root)
+            except ValueError as exc:
+                raise ValueError("Plugin ID creates an unsafe path") from exc
+            if not archive_path.is_file():
+                raise FileNotFoundError(f"{plugin_id}{PLUGIN_ARCHIVE_SUFFIX} が見つかりません。")
+            archive_path.unlink()
+            logger.info("プラグインをアンインストールしました: %s (%s)", plugin_id, root)
 
     def check_and_install(self, installed_versions: Mapping[str, str]) -> PluginUpdateResult:
         """公開Releaseを確認し、より新しい`.emplugin`を原子的に配置する。"""
@@ -99,7 +191,8 @@ class GitHubPluginUpdater:
                     errors.append(f"{plugin_id}: Releaseに{plugin_id}{PLUGIN_ARCHIVE_SUFFIX}がありません")
                     continue
                 try:
-                    self._download_and_install(plugin_id, asset)
+                    with self._install_lock:
+                        self._download_and_install(plugin_id, asset, self._plugins_dir)
                 except (OSError, TypeError, ValueError, zipfile.BadZipFile, HTTPError, URLError):
                     logger.exception("プラグインの更新に失敗しました: %s", plugin_id)
                     errors.append(f"{plugin_id}: ダウンロードまたは検証に失敗しました")
@@ -139,7 +232,7 @@ class GitHubPluginUpdater:
 
     @staticmethod
     def _latest_releases(
-        releases: list[dict[str, Any]], plugin_ids: set[str]
+        releases: list[dict[str, Any]], plugin_ids: set[str] | None = None
     ) -> dict[str, tuple[tuple[int, int, int], str, dict[str, Any]]]:
         latest: dict[str, tuple[tuple[int, int, int], str, dict[str, Any]]] = {}
         for release in releases:
@@ -151,12 +244,34 @@ class GitHubPluginUpdater:
             plugin_id = match.group("plugin_id")
             version_text = match.group("version")
             version = _parse_version(version_text)
-            if plugin_id not in plugin_ids or version is None:
+            if (plugin_ids is not None and plugin_id not in plugin_ids) or version is None:
                 continue
             previous = latest.get(plugin_id)
             if previous is None or version > previous[0]:
                 latest[plugin_id] = (version, version_text, release)
         return latest
+
+    @staticmethod
+    def _oldest_releases(
+        releases: list[dict[str, Any]], plugin_ids: set[str] | None = None
+    ) -> dict[str, tuple[tuple[int, int, int], str, dict[str, Any]]]:
+        """プラグインごとに、基本説明を持つ最古の公開Releaseを返す。"""
+        oldest: dict[str, tuple[tuple[int, int, int], str, dict[str, Any]]] = {}
+        for release in releases:
+            if release.get("draft") or release.get("prerelease"):
+                continue
+            match = _RELEASE_NAME_PATTERN.fullmatch(str(release.get("name", "")).strip())
+            if match is None:
+                continue
+            plugin_id = match.group("plugin_id")
+            version_text = match.group("version")
+            version = _parse_version(version_text)
+            if (plugin_ids is not None and plugin_id not in plugin_ids) or version is None:
+                continue
+            previous = oldest.get(plugin_id)
+            if previous is None or version < previous[0]:
+                oldest[plugin_id] = (version, version_text, release)
+        return oldest
 
     @staticmethod
     def _find_asset(release: dict[str, Any], asset_name: str) -> dict[str, Any] | None:
@@ -168,7 +283,8 @@ class GitHubPluginUpdater:
             None,
         )
 
-    def _download_and_install(self, plugin_id: str, asset: dict[str, Any]) -> None:
+    @staticmethod
+    def _asset_details(asset: dict[str, Any]) -> tuple[str, int, str]:
         url = str(asset.get("browser_download_url", ""))
         parsed_url = urlparse(url)
         if parsed_url.scheme != "https" or parsed_url.hostname != "github.com":
@@ -176,13 +292,19 @@ class GitHubPluginUpdater:
         expected_size = int(asset.get("size", 0))
         if expected_size <= 0 or expected_size > _MAX_ASSET_SIZE:
             raise ValueError("Release asset size is invalid")
+        return url, expected_size, str(asset.get("digest") or "")
 
-        self._plugins_dir.mkdir(parents=True, exist_ok=True)
-        destination = (self._plugins_dir / f"{plugin_id}{PLUGIN_ARCHIVE_SUFFIX}").resolve()
+    def _download_and_install(self, plugin_id: str, asset: dict[str, Any], plugins_dir: Path) -> None:
+        url, expected_size, expected_digest = self._asset_details(asset)
+        plugins_dir.mkdir(parents=True, exist_ok=True)
+        root = plugins_dir.resolve()
+        destination = (root / f"{plugin_id}{PLUGIN_ARCHIVE_SUFFIX}").resolve()
         try:
-            destination.relative_to(self._plugins_dir.resolve())
+            destination.relative_to(root)
         except ValueError as exc:
             raise ValueError("Plugin ID creates an unsafe path") from exc
+        if (root / plugin_id).exists():
+            raise FileExistsError(f"同名のフォルダ版プラグインが存在します: {plugin_id}")
         partial = destination.with_suffix(f"{PLUGIN_ARCHIVE_SUFFIX}.part")
         digest = hashlib.sha256()
         written = 0
@@ -197,7 +319,6 @@ class GitHubPluginUpdater:
                         output.write(chunk)
             if written != expected_size:
                 raise ValueError("Downloaded asset size does not match")
-            expected_digest = str(asset.get("digest") or "")
             if expected_digest.startswith("sha256:") and digest.hexdigest().lower() != expected_digest[7:].lower():
                 raise ValueError("Downloaded asset digest does not match")
             self._validate_archive(partial)
@@ -247,3 +368,20 @@ def _parse_version(value: str) -> tuple[int, int, int] | None:
     if match is None:
         return None
     return tuple(int(part) for part in match.groups())  # type: ignore[return-value]
+
+
+def _catalog_text(release: Mapping[str, Any], plugin_id: str) -> tuple[str, str]:
+    """Release本文から任意の表示名と説明を取り出す。"""
+    body = str(release.get("body") or "").strip()
+    if not body:
+        return plugin_id, "説明は登録されていません。"
+    lines = body.splitlines()
+    first_line = lines[0].strip()
+    name = plugin_id
+    if first_line.startswith("表示名:"):
+        candidate = first_line.removeprefix("表示名:").strip()
+        if candidate:
+            name = candidate
+            body = "\n".join(lines[1:]).strip()
+    description = body or "説明は登録されていません。"
+    return name, description

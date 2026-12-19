@@ -2,23 +2,27 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import os
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication, QComboBox, QLabel, QPushButton, QWidget
+from PySide6.QtCore import QPoint, QRect
+from PySide6.QtWidgets import QApplication, QComboBox, QLabel, QPushButton, QSizePolicy, QWidget
 
 from plugins.rs_plugin.admin_master import RsItemDialog, RsSettingsPage
 from plugins.rs_plugin.admin_sync import RsSyncSection
 from plugins.rs_plugin.auth_widget import RsAuthWidget, _IdentityResult
 from plugins.rs_plugin.calculation import format_copy_text, format_yen
 from plugins.rs_plugin.database import RsDatabase
-from plugins.rs_plugin.google_api import GoogleIdentity
+from plugins.rs_plugin.flow_layout import RsFlowLayout
+from plugins.rs_plugin.google_api import GoogleClientCredentials, GoogleIdentity
 from plugins.rs_plugin.models import (
     AuthState,
     AmountDisplay,
@@ -34,7 +38,8 @@ from plugins.rs_plugin.models import (
 from plugins.rs_plugin.repository import RsRepository
 from plugins.rs_plugin.settings import RsSettingsRepository
 from plugins.rs_plugin.plugin_widget import RsPlugin
-from plugins.rs_plugin.sync import RsChangeRecorder, RsSyncEngine
+from plugins.rs_plugin.sync import ConnectMode, RsChangeRecorder, RsSyncEngine
+from plugins.rs_plugin.sync_service import ConnectResult, RsSyncService, _CycleResult
 from plugins.rs_plugin.sync_store import RsFolderStore
 from plugins.rs_plugin.tab import RsTab
 from plugins.rs_plugin.widgets import RsItemCell
@@ -207,6 +212,21 @@ class AuthenticationTest(unittest.TestCase):
             self.assertNotIn("pin", user_row.data)
 
 
+    def test_inactive_linked_manager_cannot_be_replaced_through_setup(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = RsDatabase(Path(directory) / "rs.db")
+            database.prepare()
+            repository = RsRepository(database)
+            manager_id = repository.bootstrap_manager("manager", "manager@example.com", name="管理者")
+            repository.update_user(manager_id, UserDraft("管理者", 4, False))
+
+            self.assertFalse(repository.has_manager_login())
+            self.assertFalse(repository.can_bootstrap_manager())
+            with self.assertRaises(sqlite3.IntegrityError):
+                repository.bootstrap_manager("other", "other@example.com", manager_id)
+            self.assertEqual(repository.get_user(manager_id).google_subject, "manager")
+
+
 class SyncFormatTest(unittest.TestCase):
     def test_old_folder_store_is_upgraded_before_authentication_data_is_shared(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -223,6 +243,66 @@ class WidgetExtensionTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_packaged_client_blocks_setup_before_manager_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            setup = (Path(directory) / "google_setup.json", "shared-spreadsheet")
+            credentials = GoogleClientCredentials("id", "secret")
+            with (
+                patch("plugins.rs_plugin.auth_widget.packaged_google_setup", return_value=setup),
+                patch("plugins.rs_plugin.admin_sync.packaged_google_setup", return_value=setup),
+                patch("plugins.rs_plugin.auth_widget.load_client_credentials", return_value=credentials),
+            ):
+                plugin = RsPlugin(Path(directory))
+                self.addCleanup(plugin.close)
+                auth = plugin.findChild(RsAuthWidget)
+                tab = plugin.findChild(RsTab)
+                identity = GoogleIdentity("user", "user@example.com")
+                auth._setup_name.setText("偽の管理者")
+
+                self.assertTrue(auth._setup_button.isHidden())
+                self.assertFalse(auth._setup_button.isEnabled())
+                auth._google_purpose = "setup"
+                auth._on_google_authorized(_IdentityResult(identity=identity))
+                self.assertEqual(auth._repository.list_users(), [])
+                self.assertIs(tab._root_pages.currentWidget(), auth)
+
+                # 管理者情報が同期で入った状態から、通常ユーザーの申請へ進む。
+                auth._repository.bootstrap_manager("manager", "manager@example.com", name="管理者")
+                tab.reload_master()
+                self.assertIs(auth._pages.currentWidget(), auth._login_page)
+                auth._google_purpose = "login"
+                auth._on_google_authorized(_IdentityResult(identity=identity))
+                self.assertIs(auth._pages.currentWidget(), auth._request_page)
+                auth._request_name.setText("申請者")
+                auth._request_access()
+                self.assertEqual(auth._repository.auth_state_for_google("user"), AuthState.PENDING)
+                self.assertIs(tab._root_pages.currentWidget(), auth)
+
+    def test_manual_shared_setup_waits_for_complete_sync(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            database = RsDatabase(root / "rs.db")
+            database.prepare()
+            repository = RsRepository(database)
+            engine = RsSyncEngine(database, RsChangeRecorder())
+            service = RsSyncService(engine, root / "sync.json")
+            auth = RsAuthWidget(repository, service)
+            store = RsFolderStore(root / "shared")
+            engine.start_sharing(store.identity, ConnectMode.MERGE, datetime.now())
+            service._on_connected(store, ConnectMode.MERGE, ConnectResult(), lambda result: None)
+            auth._setup_name.setText("管理者")
+
+            identity = GoogleIdentity("manager", "manager@example.com")
+            for result in (_CycleResult(error="接続エラー"), _CycleResult(has_more=True)):
+                service._on_cycle_done(store, result)
+                auth._finish_setup(identity)
+                self.assertEqual(repository.list_users(), [])
+
+            service._on_cycle_done(store, _CycleResult())
+            auth._finish_setup(identity)
+            self.assertTrue(repository.authenticate_google("manager").can_manage)
+            service.disconnect_store()
 
     def test_item_cell_selects_price_clamps_quantity_and_disables_long_press(self) -> None:
         item = Item(
@@ -256,6 +336,61 @@ class WidgetExtensionTest(unittest.TestCase):
         single_cell = RsItemCell(legacy_single_name)
         single_cell.set_quantity(1)
         self.assertEqual(single_cell.to_sale_line().name, "単一価格")
+
+    def test_mixed_price_cells_have_uniform_rows_and_aligned_names(self) -> None:
+        parent = QWidget()
+        layout = RsFlowLayout(160, columns=2, margin=6, parent=parent)
+        cells: list[RsItemCell] = []
+        prices = [
+            (ItemPrice("", 1000),),
+            (ItemPrice("Lv.1", 1000), ItemPrice("Lv.2", 2000)),
+            (ItemPrice("", 3000),),
+            (ItemPrice("", 4000),),
+        ]
+        for index, options in enumerate(prices):
+            cell = RsItemCell(
+                Item(
+                    item_id=f"item-{index}",
+                    tab_id="tab",
+                    name=f"品目{index + 1}",
+                    prices=options,
+                    input_type=InputType.QUANTITY,
+                    max_quantity=99,
+                    is_active=True,
+                )
+            )
+            layout.addWidget(cell)
+            cells.append(cell)
+
+        height = layout.heightForWidth(600)
+        parent.resize(600, height)
+        layout.setGeometry(QRect(0, 0, 600, height))
+        parent.show()
+        self.app.processEvents()
+        first_row = [layout.itemAt(index).widget().geometry() for index in (0, 1)]
+        second_row = [layout.itemAt(index).widget().geometry() for index in (2, 3)]
+        name_labels = [cell.layout().itemAt(0).widget() for cell in cells[:2]]
+        name_tops = [label.mapTo(parent, QPoint(0, 0)).y() for label in name_labels]
+        multiple_layout = cells[1].layout()
+        combo_geometry = cells[1]._price_combo.geometry()
+        input_geometry = multiple_layout.itemAt(multiple_layout.count() - 1).geometry()
+
+        self.assertEqual(first_row[0].height(), first_row[1].height())
+        self.assertEqual(name_tops[0], name_tops[1])
+        self.assertEqual(name_labels[0].height(), name_labels[1].height())
+        self.assertTrue(
+            all(
+                label.sizePolicy().verticalPolicy() is QSizePolicy.Policy.Fixed
+                for label in name_labels
+            )
+        )
+        self.assertEqual(second_row[0].height(), first_row[0].height())
+        self.assertLessEqual(
+            input_geometry.top() - combo_geometry.bottom() - 1, multiple_layout.spacing()
+        )
+        self.assertEqual(
+            second_row[0].top(), max(geometry.bottom() for geometry in first_row) + layout.spacing() + 1
+        )
 
     def test_plugin_is_gated_until_authenticated_and_logout_hides_features(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

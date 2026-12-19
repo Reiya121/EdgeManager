@@ -180,7 +180,20 @@ class RsRepository:
 
     def list_bootstrap_managers(self) -> list[User]:
         """初回管理者設定でGoogleアカウントを紐づけられる既存管理者を返す。"""
-        return [user for user in self.list_users() if user.is_active and user.rank >= 3]
+        return [user for user in self.list_users() if user.is_active and user.rank >= 3 and not user.google_subject]
+
+    def can_bootstrap_manager(self) -> bool:
+        """Google連携済みの管理者が登録されていなければ、初回設定を許可する。"""
+        with self._database.connect() as connection:
+            return not self._has_linked_manager(connection)
+
+    @staticmethod
+    def _has_linked_manager(connection: sqlite3.Connection) -> bool:
+        return bool(
+            connection.execute(
+                "SELECT EXISTS (SELECT 1 FROM users WHERE rank >= 3 AND google_subject IS NOT NULL)"
+            ).fetchone()[0]
+        )
 
     def bootstrap_manager(
         self,
@@ -189,17 +202,13 @@ class RsRepository:
         user_id: str | None = None,
         name: str = "",
     ) -> str:
-        """ログイン可能な管理者がいない環境で、最初のGoogleアカウントを設定する。"""
+        """Google連携済みの管理者が未登録の環境で、最初のGoogleアカウントを設定する。"""
         google_subject = google_subject.strip()
         google_email = google_email.strip().lower()
         if not google_subject or not google_email:
             raise sqlite3.IntegrityError("Googleアカウントを確認できません")
         with self._writing() as connection:
-            has_manager = connection.execute(
-                "SELECT EXISTS (SELECT 1 FROM users WHERE is_deleted = 0 AND is_active = 1"
-                " AND rank >= 3 AND auth_state = 'approved' AND google_subject IS NOT NULL)"
-            ).fetchone()[0]
-            if has_manager:
+            if self._has_linked_manager(connection):
                 raise sqlite3.IntegrityError("初回管理者設定は完了しています")
             if connection.execute(
                 "SELECT EXISTS (SELECT 1 FROM users WHERE google_subject = ? AND is_deleted = 0"
@@ -210,7 +219,8 @@ class RsRepository:
             if user_id is not None:
                 cursor = connection.execute(
                     "UPDATE users SET auth_state = 'approved', google_subject = ?, google_email = ?, is_deleted = 0"
-                    " WHERE user_id = ? AND is_active = 1 AND rank >= 3",
+                    " WHERE user_id = ? AND is_active = 1 AND rank >= 3 AND is_deleted = 0"
+                    " AND google_subject IS NULL",
                     (google_subject, google_email, user_id),
                 )
                 if not cursor.rowcount:

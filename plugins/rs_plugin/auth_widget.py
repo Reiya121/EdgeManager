@@ -60,7 +60,7 @@ class RsAuthWidget(QWidget):
         self._is_working = False
         self._google_purpose = "login"
         self._request_identity: GoogleIdentity | None = None
-        self._can_join_shared_data = packaged_google_setup() is not None or sync_service.saved_store() is not None
+        self._packaged_setup = packaged_google_setup()
 
         self._pages = QStackedWidget()
         self._login_page = self._make_login_page()
@@ -74,8 +74,7 @@ class RsAuthWidget(QWidget):
         layout.addStretch(1)
         layout.addWidget(self._pages)
         layout.addStretch(1)
-        sync_service.status_changed.connect(self._reload_credentials)
-        self._reload_credentials()
+        sync_service.status_changed.connect(self.refresh)
         self.refresh()
 
     def refresh(self) -> None:
@@ -85,12 +84,14 @@ class RsAuthWidget(QWidget):
             if self._pages.currentWidget() is self._setup_page:
                 self.show_login()
             return
-        self._reload_setup_choices()
-        # OAuth設定が無い初回環境では、ここからクライアントJSONを指定してGoogleへ接続できるようにする。
-        # 配布済み共有先がある新規PCでも、管理者をローカル作成する前に既存データを受け取れる。
-        self._setup_sync_section.setVisible(
-            self._credentials is None or (self._can_join_shared_data and not self._repository.list_users())
-        )
+        if not self._packaged_setup:
+            self._reload_setup_choices()
+            if not self._repository.can_bootstrap_manager():
+                self._setup_availability.setText("登録済みの管理者でログインできません。配布元へ確認してください。")
+            elif not self._sync_service.is_ready_for_manager_setup():
+                self._setup_availability.setText("共有先に接続し、同期が完了するまでお待ちください。")
+            else:
+                self._setup_availability.clear()
         self._pages.setCurrentWidget(self._setup_page)
 
     def show_login(self) -> None:
@@ -98,6 +99,7 @@ class RsAuthWidget(QWidget):
         self._clear_statuses()
         self._request_identity = None
         self._pages.setCurrentWidget(self._login_page)
+        self._refresh_buttons()
 
     def _make_login_page(self) -> QWidget:
         page, content = _make_centered_page(
@@ -141,9 +143,11 @@ class RsAuthWidget(QWidget):
         return page
 
     def _make_setup_page(self) -> QWidget:
+        shared_client = self._packaged_setup is not None
         page, content = _make_centered_page(
-            "初回管理者設定",
-            "ログインできる管理者がまだいません。最初の管理者へGoogleアカウントを紐づけてください。",
+            "共有先への接続" if shared_client else "初回管理者設定",
+            "配布時に設定された共有先へ接続してください。管理者情報を同期するとログインできます。"
+            if shared_client else "最初の管理者へGoogleアカウントを紐づけてください。",
         )
         self._setup_manager_combo = QComboBox()
         self._setup_name = QLineEdit()
@@ -159,19 +163,26 @@ class RsAuthWidget(QWidget):
         self._setup_button.setProperty("primary", True)
         self._setup_button.clicked.connect(lambda: self._begin_google("setup"))
         self._setup_status = _make_status_label()
+        self._setup_availability = _make_status_label()
         self._setup_sync_section = RsSyncSection(self._sync_service)
-        self._setup_sync_section.setVisible(False)
         content.addWidget(self._setup_sync_section)
         content.addLayout(self._setup_form)
         content.addWidget(self._setup_button)
+        content.addWidget(self._setup_availability)
         content.addWidget(self._setup_status)
+        if shared_client:
+            for widget in (
+                self._setup_user_label, self._setup_manager_combo, self._setup_name_label, self._setup_name,
+                self._setup_button, self._setup_status, self._setup_availability,
+            ):
+                widget.hide()
         return page
 
     def _reload_credentials(self) -> None:
         """配布設定または保存済み共有設定からOAuthクライアントを読み直す。"""
         self._credentials = None
         self._credentials_error = ""
-        setup = packaged_google_setup()
+        setup = self._packaged_setup
         try:
             if setup is not None:
                 self._credentials = load_client_credentials(setup[0])
@@ -186,8 +197,8 @@ class RsAuthWidget(QWidget):
     def _refresh_buttons(self) -> None:
         """Google設定と処理中状態に合わせて認証ボタンを切り替える。"""
         enabled = self._credentials is not None and not self._is_working
-        for button in (self._google_login_button, self._setup_button):
-            button.setEnabled(enabled)
+        self._google_login_button.setEnabled(enabled)
+        self._setup_button.setEnabled(enabled and self._can_setup_manager())
         if self._credentials is None:
             message = self._credentials_error or "Googleログイン用のOAuth設定がありません。管理者向け配布版を使用してください。"
             if not self._login_status.text():
@@ -198,6 +209,8 @@ class RsAuthWidget(QWidget):
     def _begin_google(self, purpose: str) -> None:
         """作業スレッドでGoogleのアカウント選択を開始する。"""
         if self._is_working or self._credentials is None:
+            return
+        if purpose == "setup" and not self._can_setup_manager():
             return
         self._google_purpose = purpose
         self._is_working = True
@@ -254,9 +267,13 @@ class RsAuthWidget(QWidget):
     def _reload_setup_choices(self) -> None:
         """初回設定で選べる既存管理者を読み直す。"""
         managers = self._repository.list_bootstrap_managers()
+        selected_id = self._setup_manager_combo.currentData()
         self._setup_manager_combo.clear()
         for user in managers:
             self._setup_manager_combo.addItem(user.name, user.user_id)
+        index = self._setup_manager_combo.findData(selected_id)
+        if index >= 0:
+            self._setup_manager_combo.setCurrentIndex(index)
         has_existing = bool(managers)
         self._setup_user_label.setVisible(has_existing)
         self._setup_manager_combo.setVisible(has_existing)
@@ -265,7 +282,10 @@ class RsAuthWidget(QWidget):
 
     def _finish_setup(self, identity: GoogleIdentity) -> None:
         """確認済みGoogleアカウントを最初の管理者へ紐づけてログインする。"""
-        user_id = self._setup_manager_combo.currentData() if self._setup_manager_combo.isVisible() else None
+        if not self._can_setup_manager():
+            self.refresh()
+            return
+        user_id = self._setup_manager_combo.currentData()
         try:
             manager_id = self._repository.bootstrap_manager(
                 identity.subject, identity.email, user_id, self._setup_name.text()
@@ -274,6 +294,13 @@ class RsAuthWidget(QWidget):
             self._setup_status.setText(str(error))
             return
         self.logged_in.emit(manager_id)
+
+    def _can_setup_manager(self) -> bool:
+        return (
+            self._packaged_setup is None
+            and self._repository.can_bootstrap_manager()
+            and self._sync_service.is_ready_for_manager_setup()
+        )
 
     def _clear_statuses(self) -> None:
         """各画面の状態表示を消す。"""

@@ -20,6 +20,7 @@ from main.core.release_updater import GitHubReleaseUpdater, ReleaseUpdateResult,
 from main.core.version import APP_VERSION
 from main.ui.edge_display_controller import EdgeAutoHideController
 from main.ui.plugin_host import PluginHostWidget
+from main.ui.plugin_manager_dialog import PluginManagerDialog
 from main.ui.settings_dialog import SettingsDialog
 from main.ui.tray_icon_backend import create_tray_icon_backend
 
@@ -162,6 +163,7 @@ class SystemTrayIcon(QtCore.QObject):
         self._plugin_updater: GitHubPluginUpdater | None = None
         self._plugin_update_thread: _PluginUpdateThread | None = None
         self._manual_plugin_update_check = False
+        self._plugin_manager_dialog: PluginManagerDialog | None = None
         self._backend.set_tool_tip(_APP_NAME)
 
         # 通知領域の実装はメニューを所有しないため、ここで参照を保持し続ける。
@@ -273,6 +275,8 @@ class SystemTrayIcon(QtCore.QObject):
     def set_plugin_updater(self, updater: GitHubPluginUpdater) -> None:
         """プラグインのGitHub Release更新を有効化する。"""
         self._plugin_updater = updater
+        if hasattr(self, "_plugin_manager_action"):
+            self._plugin_manager_action.setEnabled(self._plugin_manager is not None)
 
     def show_already_running_message(self) -> None:
         """多重起動しようとした際に、既に起動中であることをトレイの通知で知らせる。"""
@@ -315,6 +319,10 @@ class SystemTrayIcon(QtCore.QObject):
 
         # プラグインが1つも見つからない場合でも、フォルダへ追加した後に再読み込みできるようにする。
         self._plugin_menu.addSeparator()
+        self._plugin_manager_action = self._plugin_menu.addAction(
+            "プラグインマネージャー...", self._open_plugin_manager
+        )
+        self._plugin_manager_action.setEnabled(self._plugin_updater is not None)
         self._plugin_update_action = self._plugin_menu.addAction(
             "更新を確認", lambda: self._start_plugin_update(manual=True)
         )
@@ -434,10 +442,7 @@ class SystemTrayIcon(QtCore.QObject):
             message = f"プラグインを更新しました: {changes}"
             if result.errors:
                 message += "\n一部の更新に失敗しました: " + "、".join(result.errors)
-            if self._manual_plugin_update_check:
-                self._show_attention_message(message, warning=bool(result.errors))
-            else:
-                self._backend.show_message(_APP_NAME, message, warning=bool(result.errors))
+            self._backend.show_message(_APP_NAME, message, warning=bool(result.errors))
         elif self._manual_plugin_update_check and result.status in (
             PluginUpdateStatus.UP_TO_DATE,
             PluginUpdateStatus.NO_PLUGINS,
@@ -445,20 +450,37 @@ class SystemTrayIcon(QtCore.QObject):
             message = "プラグインは最新版です。" if result.status is PluginUpdateStatus.UP_TO_DATE else (
                 "自動更新対象のプラグインがありません。"
             )
-            self._show_attention_message(message)
+            self._backend.show_message(_APP_NAME, message)
         elif result.status is PluginUpdateStatus.ERROR:
             details = result.message or "、".join(result.errors) or "詳細はログを確認してください。"
             message = f"プラグインの更新に失敗しました。\n{details}"
-            if self._manual_plugin_update_check:
-                self._show_attention_message(message, warning=True)
-            else:
-                self._backend.show_message(_APP_NAME, message, warning=True)
+            self._backend.show_message(_APP_NAME, message, warning=True)
 
     def _on_plugin_update_thread_finished(self) -> None:
         """プラグイン更新スレッドを解放する。"""
         self._plugin_update_thread = None
         if hasattr(self, "_plugin_update_action") and self._plugin_manager is not None:
             self._plugin_update_action.setEnabled(bool(self._plugin_manager.discovered_plugins))
+
+    def _open_plugin_manager(self) -> None:
+        """GitHub上の公開プラグインを導入・削除する管理画面を開く。"""
+        if self._plugin_updater is None or self._plugin_manager is None:
+            return
+        if self._plugin_manager_dialog is None:
+            dialog = PluginManagerDialog(self._plugin_updater, self._plugin_manager)
+            dialog.plugins_changed.connect(self._on_managed_plugins_changed)
+            self._plugin_manager_dialog = dialog
+        self._plugin_manager_dialog.show()
+        self._plugin_manager_dialog.raise_()
+        self._plugin_manager_dialog.activateWindow()
+
+    def _on_managed_plugins_changed(self) -> None:
+        """マネージャーによる導入・削除を、タブとトレイメニューへ即時反映する。"""
+        if self._plugin_host is None:
+            return
+        self._plugin_host.reload_plugins()
+        self._build_plugin_menu()
+        self._build_plugin_dirs_menu()
 
     def _on_active_toggled(self, checked: bool) -> None:
         """エッジ自動表示の有効/無効切り替えをコントローラーへ反映する。
@@ -562,12 +584,9 @@ class SystemTrayIcon(QtCore.QObject):
             else:
                 logger.info("更新の適用が見送られました（version=%s）。", result.version)
         elif manual and result.status is ReleaseUpdateStatus.UP_TO_DATE:
-            self._show_attention_message("最新版です。")
+            self._backend.show_message(_APP_NAME, "最新版です。")
         elif result.status not in (ReleaseUpdateStatus.UP_TO_DATE, ReleaseUpdateStatus.UNAVAILABLE):
-            if manual:
-                self._show_attention_message(result.message, warning=True)
-            else:
-                self._backend.show_message(_APP_NAME, result.message, warning=True)
+            self._backend.show_message(_APP_NAME, result.message, warning=True)
 
     def _on_release_update_thread_finished(self) -> None:
         """更新スレッドを解放し、メニューを再び操作可能にする。"""
@@ -577,8 +596,9 @@ class SystemTrayIcon(QtCore.QObject):
 
     def _quit(self) -> None:
         """アプリケーションを終了する。"""
-        if self._update_thread is not None or self._plugin_update_thread is not None:
-            self._backend.show_message(_APP_NAME, "更新確認が終わってから終了してください。")
+        manager_busy = self._plugin_manager_dialog is not None and self._plugin_manager_dialog.is_busy
+        if self._update_thread is not None or self._plugin_update_thread is not None or manager_busy:
+            self._backend.show_message(_APP_NAME, "更新確認・プラグイン操作が終わってから終了してください。")
             return
         app = QtCore.QCoreApplication.instance()
         if app is not None:

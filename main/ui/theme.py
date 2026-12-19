@@ -166,6 +166,41 @@ QListWidget::item:hover:!selected {{
     background-color: {ROW_HOVER};
 }}
 
+/* --- プラグインマネージャーの一覧表 --- */
+QTableWidget#pluginManagerTable {{
+    background-color: {INPUT_BG};
+    alternate-background-color: {SURFACE};
+    border: 2px solid {BORDER};
+    gridline-color: {BORDER};
+    outline: none;
+}}
+QTableWidget#pluginManagerTable::item {{
+    padding: 6px;
+}}
+QTableWidget#pluginManagerTable::item:selected {{
+    background-color: {SELECTION_BG};
+}}
+QTableWidget#pluginManagerTable::item:hover:!selected {{
+    background-color: {ROW_HOVER};
+}}
+QTableWidget#pluginManagerTable QHeaderView::section {{
+    background-color: {SURFACE};
+    color: {TEXT};
+    border: none;
+    border-right: 1px solid {BORDER};
+    border-bottom: 2px solid {BORDER};
+    padding: 6px;
+}}
+QTableWidget#pluginManagerTable QTableCornerButton::section {{
+    background-color: {SURFACE};
+    border: none;
+    border-right: 1px solid {BORDER};
+    border-bottom: 2px solid {BORDER};
+}}
+QWidget#pluginManagerActions {{
+    background-color: transparent;
+}}
+
 /* --- ボタン --- */
 QPushButton {{
     background-color: {SURFACE};

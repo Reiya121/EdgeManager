@@ -43,6 +43,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QPushButton,
+    QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -393,7 +394,9 @@ class RsItemCell(QFrame):
         self._checkbox: RsCheckBox | None = None
         self._quantity_edit: RsNumberEdit | None = None
         self._price_combo: QComboBox | None = None
-        self.setFixedHeight(_ITEM_CELL_HEIGHT + (28 if len(item.prices) > 1 else 0))
+        # レイアウト側で全品目を同じ高さにする。複数価格だけ固定値を足すと、
+        # テーマによって価格選択欄の下へ余分な空白ができるため、内容の推奨高さに任せる。
+        self.setMinimumHeight(_ITEM_CELL_HEIGHT)
 
         # 単価は途中で切れると別の金額に見えるため、省略せずに幅を確保する
         self._price_label = QLabel()
@@ -410,13 +413,18 @@ class RsItemCell(QFrame):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 4, 6, 4)
         layout.setSpacing(2)
-        layout.addWidget(RsElidedLabel(item.name))
+        self._name_label = RsElidedLabel(item.name)
+        # 余った高さでラベルが伸びると、中央描画される文字だけが上下にずれる。
+        self._name_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        layout.addWidget(self._name_label)
         if len(item.prices) > 1:
             self._price_combo = QComboBox()
             for option in item.prices:
                 self._price_combo.addItem(option.name or "（名称なし）", option.price)
             self._price_combo.currentIndexChanged.connect(self._on_price_changed)
             layout.addWidget(self._price_combo)
+        # 高さや価格選択欄の有無にかかわらず、品名は上、入力欄は下に揃える。
+        layout.addStretch(1)
         layout.addLayout(input_row)
         self._refresh_price_label()
 

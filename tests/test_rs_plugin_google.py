@@ -198,7 +198,7 @@ class CurrentEdgeManagerCompatibilityTest(unittest.TestCase):
         discovered = loader.discover()
         self.assertIn("rs_plugin", discovered)
         self.assertFalse([failure for failure in loader.failures if failure.plugin_id == "rs_plugin"])
-        self.assertEqual(discovered["rs_plugin"].plugin_class.VERSION, "1.4.1")
+        self.assertEqual(discovered["rs_plugin"].plugin_class.VERSION, "1.4.6")
 
     def test_private_package_includes_setup_without_creators_token(self) -> None:
         """配布用アーカイブから、別PCで使うOAuth設定と共有先だけを読み込める。"""

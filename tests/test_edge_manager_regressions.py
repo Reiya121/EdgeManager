@@ -6,21 +6,23 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QRect, Qt
-from PySide6.QtGui import QGuiApplication, QKeySequence
+from PySide6.QtGui import QGuiApplication, QIcon, QKeySequence
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 
 from main.core.models import EdgeModeSettings
+from main.core.plugin_updater import PluginUpdateResult, PluginUpdateStatus, UpdatedPlugin
+from main.core.release_updater import ReleaseUpdateResult, ReleaseUpdateStatus
 from main.core.repository import EdgeModeSettingsRepository
 from main.ui.edge_display_controller import EdgeAutoHideController, _is_neighbor_on_edge
 from main.ui.global_hotkey import normalize_hotkey
 from main.ui.settings_dialog import SettingsDialog
-from main.ui.tray import _defer_until_tray_menu_closed, _prepare_attention_dialog
+from main.ui.tray import SystemTrayIcon, _defer_until_tray_menu_closed, _prepare_attention_dialog
 
 
 class GlobalHotkeyInputTest(unittest.TestCase):
@@ -118,6 +120,46 @@ class FullscreenUpdateUiTest(unittest.TestCase):
         self.assertEqual(dialog.windowModality(), Qt.WindowModality.ApplicationModal)
         self.assertTrue(dialog.testOption(QMessageBox.Option.DontUseNativeDialog))
         dialog.close()
+
+    def _create_tray(self) -> tuple[SystemTrayIcon, MagicMock]:
+        backend = MagicMock()
+        autostart = MagicMock()
+        autostart.is_available.return_value = False
+        autostart.is_enabled.return_value = False
+        with patch("main.ui.tray.create_tray_icon_backend", return_value=backend):
+            tray = SystemTrayIcon(QIcon(), MagicMock(), autostart)
+        return tray, backend
+
+    def test_manual_release_check_result_uses_notification(self) -> None:
+        tray, backend = self._create_tray()
+        tray._manual_update_check = True
+
+        with patch.object(tray, "_show_attention_message") as show_dialog:
+            tray._on_release_update_completed(ReleaseUpdateResult(ReleaseUpdateStatus.UP_TO_DATE))
+
+        backend.show_message.assert_called_once()
+        self.assertEqual(backend.show_message.call_args.args[1], "最新版です。")
+        show_dialog.assert_not_called()
+
+    def test_manual_plugin_update_result_uses_notification(self) -> None:
+        tray, backend = self._create_tray()
+        tray._manual_plugin_update_check = True
+        tray._plugin_host = MagicMock()
+        result = PluginUpdateResult(
+            PluginUpdateStatus.UPDATED,
+            updated=(UpdatedPlugin("sample", "1.0.0", "1.1.0"),),
+        )
+
+        with (
+            patch.object(tray, "_build_plugin_menu"),
+            patch.object(tray, "_build_plugin_dirs_menu"),
+            patch.object(tray, "_show_attention_message") as show_dialog,
+        ):
+            tray._on_plugin_update_completed(result)
+
+        backend.show_message.assert_called_once()
+        self.assertEqual(backend.show_message.call_args.args[1], "プラグインを更新しました: sample 1.0.0 → 1.1.0")
+        show_dialog.assert_not_called()
 
 
 if __name__ == "__main__":

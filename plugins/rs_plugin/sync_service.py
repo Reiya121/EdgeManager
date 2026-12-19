@@ -141,6 +141,7 @@ class RsSyncService(QObject):
         self._failures = 0
         self._error = ""
         self._last_success: datetime | None = None
+        self._has_completed_sync = False
         self._connected_at = now()
         self._unsent = self._read_unsent()
         if self._store is not None:
@@ -152,6 +153,18 @@ class RsSyncService(QObject):
     def saved_store(self) -> RsSyncStore | None:
         """最後に接続した共有先を返す。接続を解除した後も、次に接続するときのために残る。"""
         return store_from_config(self._config)
+
+    def is_ready_for_manager_setup(self) -> bool:
+        """共有先の既存データを受信し終えたか、共有先をまだ設定していないかを返す。"""
+        if self._is_busy:
+            return False
+        target = self._engine.target()
+        if target is None:
+            return self._store is None and self.saved_store() is None
+        return (
+            self._store is not None and self._store.identity == target
+            and self._has_completed_sync and not self._error
+        )
 
     def status(self) -> SyncStatus:
         """今の同期の状態を返す。"""
@@ -193,6 +206,7 @@ class RsSyncService(QObject):
     def disconnect_store(self) -> None:
         """同期を止める。このPCのデータと未送信の変更は残す。"""
         self._store = None
+        self._has_completed_sync = False
         self._timer.stop()
         self._failures = 0
         self._error = ""
@@ -263,6 +277,8 @@ class RsSyncService(QObject):
                 self._failures = 0
                 self._error = ""
                 self._last_success = self._now()
+                if not result.has_more:
+                    self._has_completed_sync = True
                 self._is_prepared = True
                 delay = timedelta(0) if result.has_more else SYNC_INTERVAL
             self._is_busy = False
@@ -299,6 +315,7 @@ class RsSyncService(QObject):
             self._failures = 0
             self._error = ""
             self._last_success = None
+            self._has_completed_sync = False
             self._connected_at = self._now()
             self._pending_delay = None
             self._save_config(True, store.to_config())
